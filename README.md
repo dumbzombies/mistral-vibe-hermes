@@ -22,7 +22,7 @@ Or by URL:
 hermes plugins install https://github.com/dumbzombies/mistral-vibe-hermes
 ```
 
-Then set your key — either way works:
+Then set your key, either way works:
 
 ```bash
 export MISTRAL_VIBE_KEY=mstrl_…
