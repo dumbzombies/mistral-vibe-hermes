@@ -1,0 +1,9 @@
+name: mistral-vibe
+version: 2.0.0
+kind: model-provider
+manifest_version: 2
+description: "Mistral Vibe — Mistral models billed against the Vibe allowance. Runs its own loopback server inside Hermes; no proxy or daemon."
+author: dumbzombies
+license: MIT
+homepage: https://github.com/dumbzombies/mistral-vibe-hermes
+tags: [model-provider, mistral, vibe, quota]
