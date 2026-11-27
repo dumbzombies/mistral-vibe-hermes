@@ -96,6 +96,13 @@ def load_plugin() -> types.ModuleType:
     base = types.ModuleType("providers.base")
 
     class ProviderProfile:
+        # Base-class fields the plugin reads straight off the instance, as the real
+        # dataclass provides them.
+        default_max_tokens = None
+        base_url = ""
+        api_mode = "chat_completions"
+        name = ""
+
         def __init__(self, **kwargs):
             self.__dict__.update(kwargs)
 
@@ -107,7 +114,8 @@ def load_plugin() -> types.ModuleType:
 
     base.ProviderProfile = ProviderProfile
     providers.base = base
-    providers.register_provider = lambda profile: None
+    registered: list = []
+    providers.register_provider = registered.append
     sys.modules["providers"] = providers
     sys.modules["providers.base"] = base
 
@@ -129,6 +137,7 @@ def load_plugin() -> types.ModuleType:
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
     spec.loader.exec_module(module)
+    module.registered_profile = registered[0]  # the instance the plugin actually registers
     return module
 
 
@@ -247,14 +256,10 @@ def main() -> int:
         and by_id["mistral-medium-latest"]["label"] == "Mistral Medium (Vibe)",
     )
     check("every row carries a note", all(row.get("note") for row in rows or []))
-    profile = module.MistralVibeProfile(
-        name="mistral-vibe", fallback_models=module.MODELS, default_max_tokens=8192,
-        model_capabilities={}, model_aliases={}, base_url=module.DEFAULT_UPSTREAM + "/v1",
-        api_mode="chat_completions",
-    )
+    profile = module.registered_profile  # field-style hooks only exist on the registered one
     # Measured ceilings: mistral-large-4-0 rejects anything above 262144 with a 400.
     check("per-model output cap", profile.get_max_tokens("mistral-large-4-0") == 262144, str(profile.get_max_tokens("mistral-large-4-0")))
-    check("output cap falls back for unknown model", profile.get_max_tokens("nope") == 8192)
+    check("output cap falls back for unknown model", profile.get_max_tokens("nope") == profile.default_max_tokens)
     check("context window from the live catalog", profile.get_model_context_length("mistral-medium-latest") == 262144
           and profile.get_model_context_length("zai-glm-5-3") == 1048576)
     check("catalog stays the curated five", profile.fetch_models() == list(module.MODELS), str(profile.fetch_models()))

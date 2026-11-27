@@ -456,6 +456,51 @@ class _Server:
 # ── profile ──────────────────────────────────────────────────────────
 
 
+def _model_setup_flow(profile: Any, config: Any, current_model: str, args: Any) -> None:
+    """``hermes model`` step for this provider: key, then a picker with real names.
+
+    Core's generic API-key flow prints bare wire ids, and the friendly name only
+    exists in a note slot that flow never fills. Everything else (prompt wording,
+    config write, credential storage) stays Hermes' own, imported lazily so provider
+    discovery never pays for a setup import.
+    """
+    from hermes_cli.config import save_env_value
+    from hermes_cli.model_setup import persist_model_selection
+
+    key = _resolve_key(None)
+    if not key:
+        from hermes_cli.cli_output import line_input
+
+        try:
+            typed = line_input("Mistral Vibe API key (mstrl_…): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if not typed:
+            print("No key entered. Get one at https://chat.mistral.ai/code → Advanced.")
+            return
+        save_env_value("MISTRAL_VIBE_KEY", typed)
+        key = typed
+
+    rows = profile.discover_models() or []
+    notes = {row["id"]: row["note"] for row in rows if row.get("note")}
+    ids = [row["id"] for row in rows] or list(MODELS)
+    try:
+        from hermes_cli.auth import _prompt_model_selection
+    except ImportError:  # pragma: no cover - older Hermes without the picker helper
+        selected = ids[0] if ids else ""
+    else:
+        selected = _prompt_model_selection(
+            ids, current_model=current_model, notes=notes,
+            confirm_provider=profile.name, confirm_base_url=profile.base_url, confirm_api_key=key,
+            title="Select default Mistral Vibe model:",
+        )
+    if not selected:
+        print("No change.")
+        return
+    persist_model_selection(selected, profile.name, base_url=profile.base_url, api_mode=profile.api_mode)
+    print(f"Default model set to: {selected} — {MODEL_LABELS.get(selected, '')}")
+
+
 class MistralVibeProfile(ProviderProfile):
     def discover_models(self, **kwargs: Any) -> list[dict[str, Any]] | None:
         """Annotated picker rows: the wire id stays the id, the note carries the name.
@@ -492,14 +537,6 @@ class MistralVibeProfile(ProviderProfile):
         ladder = effort_ladder(str(model or ""))
         return ladder or None
 
-    def setup_reasoning_efforts(self, model: str) -> tuple[str, ...] | None:
-        """Levels the ``hermes model`` effort step offers: exactly what reaches the wire.
-
-        Every one of them is also a Hermes ladder name, so the picker offers no level
-        that would silently collapse into another one.
-        """
-        return effort_ladder(str(model or "")) or None
-
     def build_api_kwargs_extras(
         self, *, reasoning_config: dict | None = None, **context: Any
     ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -526,51 +563,6 @@ class MistralVibeProfile(ProviderProfile):
         if mapped is None:
             return {}, {}
         return {}, {"reasoning_effort": mapped}
-
-    def model_setup_flow(self, config: Any, current_model: str, args: Any) -> None:
-        """``hermes model`` step for this provider: key, then a picker with real names.
-
-        Core's generic API-key flow prints bare wire ids, and the friendly name only
-        exists in a note slot that flow never fills. Everything else (prompt wording,
-        config write, credential storage) stays Hermes' own, imported lazily so provider
-        discovery never pays for a setup import.
-        """
-        from hermes_cli.config import save_env_value
-        from hermes_cli.model_setup import persist_model_selection
-        from hermes_cli.models import static_catalog
-
-        key = _resolve_key(None)
-        if not key:
-            from hermes_cli.cli_output import line_input
-
-            try:
-                typed = line_input("Mistral Vibe API key (mstrl_…): ").strip()
-            except (EOFError, KeyboardInterrupt):
-                return
-            if not typed:
-                print("No key entered. Get one at https://chat.mistral.ai/code → Advanced.")
-                return
-            save_env_value("MISTRAL_VIBE_KEY", typed)
-            key = typed
-
-        rows = self.discover_models() or []
-        notes = {row["id"]: row["note"] for row in rows if row.get("note")}
-        ids = [row["id"] for row in rows] or static_catalog("mistral-vibe")
-        try:
-            from hermes_cli.auth import _prompt_model_selection
-        except ImportError:  # pragma: no cover - older Hermes without the picker helper
-            selected = ids[0] if ids else ""
-        else:
-            selected = _prompt_model_selection(
-                ids, current_model=current_model, notes=notes,
-                confirm_provider=self.name, confirm_base_url=self.base_url, confirm_api_key=key,
-                title="Select default Mistral Vibe model:",
-            )
-        if not selected:
-            print("No change.")
-            return
-        persist_model_selection(selected, self.name, base_url=self.base_url, api_mode=self.api_mode)
-        print(f"Default model set to: {selected} — {MODEL_LABELS.get(selected, '')}")
 
     def create_client(self, **client_kwargs: Any) -> Any:
         """Point the shared OpenAI client at this process's own loopback server.
@@ -642,39 +634,49 @@ class MistralVibeProfile(ProviderProfile):
         )
 
 
-register_provider(
-    MistralVibeProfile(
-        name="mistral-vibe",
-        aliases=("mistral-vibe-direct", "vibe"),
-        display_name="Mistral Vibe",
-        description="Mistral Vibe — $300/month Vibe allowance",
-        signup_url="https://chat.mistral.ai/code",
-        env_vars=("MISTRAL_VIBE_KEY",),
-        base_url=f"{DEFAULT_UPSTREAM}/v1",
-        auth_type="api_key",
-        api_mode="chat_completions",
-        default_aux_model="zai-glm-5-3-flash",
-        fallback_models=MODELS,
-        # Short names, resolved before core guessing; keeps `/model glm-flash` working
-        # like omp's fuzzy `--model glm-flash`.
-        model_aliases={
-            "glm": "zai-glm-5-3",
-            "glm-flash": "zai-glm-5-3-flash",
-            "deepseek": "deepseek-v4-1-flash-1017",
-            "deepseek-flash": "deepseek-v4-1-flash-1017",
-            "large": "mistral-large-4-0",
-            "medium": "mistral-medium-latest",
-        },
-        default_headers={"User-Agent": _vibe_ua()},
-        model_capabilities={
-            model: {
-                "supports_reasoning": True,
-                "supports_vision": model != "zai-glm-5-3",
-                "supports_tools": True,
-                "context_window": CONTEXT_WINDOW.get(model, 1048576),
-                "model_family": "mistral",
-            }
-            for model in MODELS
-        },
-    )
+def _setup_efforts(model: str) -> tuple[str, ...] | None:
+    """Levels the ``hermes model`` effort step offers: exactly what reaches the wire."""
+    return effort_ladder(str(model or "")) or None
+
+
+_PROFILE = MistralVibeProfile(
+    name="mistral-vibe",
+    aliases=("mistral-vibe-direct", "vibe"),
+    display_name="Mistral Vibe",
+    description="Mistral Vibe — $300/month Vibe allowance",
+    signup_url="https://chat.mistral.ai/code",
+    env_vars=("MISTRAL_VIBE_KEY",),
+    base_url=f"{DEFAULT_UPSTREAM}/v1",
+    auth_type="api_key",
+    api_mode="chat_completions",
+    default_aux_model="zai-glm-5-3-flash",
+    fallback_models=MODELS,
+    # Short names, resolved before core guessing; keeps `/model glm-flash` working
+    # like omp's fuzzy `--model glm-flash`.
+    model_aliases={
+        "glm": "zai-glm-5-3",
+        "glm-flash": "zai-glm-5-3-flash",
+        "deepseek": "deepseek-v4-1-flash-1017",
+        "deepseek-flash": "deepseek-v4-1-flash-1017",
+        "large": "mistral-large-4-0",
+        "medium": "mistral-medium-latest",
+    },
+    default_headers={"User-Agent": _vibe_ua()},
+    model_capabilities={
+        model: {
+            "supports_reasoning": bool(effort_ladder(model)),
+            "supports_vision": VISION[model],
+            "supports_tools": True,
+            "context_window": CONTEXT_WINDOW[model],
+            "model_family": "mistral",
+        }
+        for model in MODELS
+    },
+    # `model_setup_flow` and `setup_reasoning_efforts` are dataclass FIELDS on
+    # ProviderProfile, not overridable methods: a subclass method of the same name
+    # is shadowed by the field's None/() default, so they must be passed here.
+    model_setup_flow=lambda config, current_model, args: _model_setup_flow(
+        _PROFILE, config, current_model, args),
+    setup_reasoning_efforts=_setup_efforts,
 )
+register_provider(_PROFILE)
