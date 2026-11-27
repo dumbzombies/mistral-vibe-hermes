@@ -18,28 +18,24 @@ One command, native to Hermes:
 hermes plugins install dumbzombies/mistral-vibe-hermes
 ```
 
-That is the whole install. If you would rather have the key written for you, and
-the machine is remote or in Docker, the repo also ships a wrapper:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/dumbzombies/mistral-vibe-hermes/master/install.sh | bash
-# or, from a clone:
-./install.sh --key mstrl_…            # this host
-./install.sh --remote user@host       # over ssh
-./install.sh --container hermes       # docker; reads its HERMES_HOME
-```
-
-The wrapper runs the same `hermes plugins install`, then writes
-`MISTRAL_VIBE_KEY` into `$HERMES_HOME/.env` (mode 600) and drops a legacy
-`plugins/model-providers/mistral-vibe` copy if one exists, since both locations
-load and the provider would register twice.
-
 Then set your key, either way works:
 
 ```bash
 export MISTRAL_VIBE_KEY=mstrl_…
 # or add it to $HERMES_HOME/.env
 ```
+
+Remote host and Docker are the same command on the target:
+
+```bash
+ssh host 'hermes plugins install dumbzombies/mistral-vibe-hermes'
+docker exec hermes hermes plugins install dumbzombies/mistral-vibe-hermes
+```
+
+The repo holds only the plugin, so nothing here can touch your home directory
+outside `$HERMES_HOME/plugins/mistral-vibe`. Hermes' install-time security scan
+of a third-party source will still warn that it is unreviewed; approve it if you
+trust the source.
 
 ## Use
 
