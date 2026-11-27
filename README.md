@@ -12,15 +12,27 @@ no Worker, no daemon, and no port to open. Stdlib only.
 
 ## Install
 
+One command, native to Hermes:
+
 ```bash
 hermes plugins install dumbzombies/mistral-vibe-hermes
 ```
 
-Or by URL:
+That is the whole install. If you would rather have the key written for you, and
+the machine is remote or in Docker, the repo also ships a wrapper:
 
 ```bash
-hermes plugins install https://github.com/dumbzombies/mistral-vibe-hermes
+curl -fsSL https://raw.githubusercontent.com/dumbzombies/mistral-vibe-hermes/master/install.sh | bash
+# or, from a clone:
+./install.sh --key mstrl_…            # this host
+./install.sh --remote user@host       # over ssh
+./install.sh --container hermes       # docker; reads its HERMES_HOME
 ```
+
+The wrapper runs the same `hermes plugins install`, then writes
+`MISTRAL_VIBE_KEY` into `$HERMES_HOME/.env` (mode 600) and drops a legacy
+`plugins/model-providers/mistral-vibe` copy if one exists, since both locations
+load and the provider would register twice.
 
 Then set your key, either way works:
 
