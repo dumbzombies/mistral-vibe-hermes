@@ -56,20 +56,37 @@ Remove it with `hermes plugins remove mistral-vibe`.
 
 ## Models
 
-| id | context | notes |
-|---|---|---|
-| `mistral-large-4-0` | 1M | reasoning, vision |
-| `mistral-medium-latest` | 256k | reasoning, vision |
-| `zai-glm-5-3` | 1M | reasoning |
-| `zai-glm-5-3-flash` | 1M | reasoning, vision |
-| `deepseek-v4-1-flash-1017` | 1M | reasoning, vision |
+| id | context | output | notes |
+|---|---|---|---|
+| `mistral-large-4-0` | 1M | 256k | reasoning, vision |
+| `mistral-medium-latest` | 256k | 256k | reasoning, vision |
+| `zai-glm-5-3` | 1M | 128k | reasoning |
+| `zai-glm-5-3-flash` | 1M | 128k | reasoning, vision |
+| `deepseek-v4-1-flash-1017` | 1M | 128k | reasoning, vision |
 
-The picker shows the same names omp uses, with the wire id kept selectable:
-`zai-glm-5-3-flash · GLM 5.3 Flash (Vibe) · 1M ctx, reasoning, vision`.
+Context comes from the live catalog (`max_context_length`), and the output caps are
+the ones the endpoint enforces — `mistral-large-4-0` rejects anything above 262144.
+`hermes model` shows the same names omp uses, with the wire id kept selectable:
+
+```
+zai-glm-5-3-flash  · GLM 5.3 Flash (Vibe) · 1M ctx, 128k out, reasoning, vision
+```
+
 Short aliases work too: `glm`, `glm-flash`, `deepseek`, `large`, `medium`.
 
-Thinking levels are clamped per model, so `--reasoning high` or `max` never gets a 422.
-`minimal`, `low`, `xhigh` and `ultra` map onto what each model accepts.
+Thinking levels are whatever each model actually accepts, measured live; anything
+else in Hermes' ladder is mapped onto the nearest accepted level, downward:
+
+| model | wire levels |
+|---|---|
+| `zai-glm-5-3`, `zai-glm-5-3-flash` | `low`, `high`, `max` |
+| `deepseek-v4-1-flash-1017` | `none`, `low`, `high`, `xhigh`, `max` |
+| `mistral-large-4-0` | `low`, `medium`, `high` |
+| `mistral-medium-latest` | `none`, `high` |
+
+So `--reasoning max` on `mistral-large-4-0` sends `high`, and `--reasoning medium`
+on `mistral-medium-latest` sends `none` — never an invented level that 400s the
+whole turn. `hermes model` offers only the levels that reach the wire.
 
 ## What it fixes
 
@@ -78,6 +95,8 @@ All of it is handled in `normalize_request` / `normalize_response`, in one file:
 
 - `store`, `service_tier`, `safety_identifier` are rejected with 422 → dropped
 - `reasoning_effort` outside a model's set fails the whole turn → clamped per model
+- a profile that overrides neither `build_api_kwargs_extras` nor `reasoning_payload`
+  sends **no** reasoning field at all → `reasoning_effort` is emitted top-level
 - `role: "developer"` is not in Mistral's enum → sent as `system`
 - replayed `reasoning_content` is a 422 → stripped
 - `max_completion_tokens` is unknown → aliased to `max_tokens`
@@ -103,8 +122,10 @@ that payload describe the API allowance, which is why a naive read reports the w
 python3 test/plugin_check.py
 ```
 
-24 checks against a local fake upstream: request shaping, SSE, the finish-chunk split, the
-picker rows, and the usage hook. No key, no network, no Hermes install.
+38 checks against a local fake upstream: request shaping, SSE, the finish-chunk split,
+the picker rows and their notes, per-model context/output caps, the effort clamp per
+model, the served `/v1/models` limits, and the usage hook. No key, no network, no
+Hermes install.
 
 ## License
 

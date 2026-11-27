@@ -362,7 +362,17 @@ class _Handler(BaseHTTPRequestHandler):
                         "id": model,
                         "object": "model",
                         "owned_by": "mistralai",
-                        "capabilities": {"completion_chat": True, "function_calling": True, "reasoning": True},
+                        # Same figures the picker notes show, so an OpenAI client that
+                        # reads `/v1/models` budgets against the real limits.
+                        "max_context_length": CONTEXT_WINDOW[model],
+                        "context_length": CONTEXT_WINDOW[model],
+                        "max_output_tokens": MAX_TOKENS[model],
+                        "capabilities": {
+                            "completion_chat": True,
+                            "function_calling": True,
+                            "reasoning": bool(effort_ladder(model)),
+                            "vision": VISION[model],
+                        },
                     }
                     for model in MODELS
                 ],

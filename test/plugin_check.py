@@ -210,6 +210,16 @@ def main() -> int:
         "models listed",
         json.loads(urllib.request.urlopen(url.replace("/v1", "/healthz"), timeout=5).read())["ok"] is True,
     )
+    served = {row["id"]: row for row in json.loads(
+        urllib.request.urlopen(f"{url}/models", timeout=5).read())["data"]}
+    check(
+        "served models advertise the real limits",
+        served["mistral-large-4-0"]["max_output_tokens"] == 262144
+        and served["zai-glm-5-3"]["max_context_length"] == 1048576
+        and served["zai-glm-5-3"]["capabilities"]["vision"] is False
+        and served["mistral-medium-latest"]["max_context_length"] == 262144,
+        str(served.get("mistral-large-4-0")),
+    )
 
     status, raw = post(f"{url}/chat/completions", {
         "model": "mistral-medium-latest", "max_tokens": 8,
