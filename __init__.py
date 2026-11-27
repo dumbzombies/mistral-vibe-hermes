@@ -44,15 +44,18 @@ MODELS = (
     "mistral-large-4-0",
     "mistral-medium-latest",
 )
-CONTEXT_WINDOW = {
-    "mistral-medium-latest": 262144,
-}
+# Reported by the live catalog (`/v1/models?surface=vibe-code` → `max_context_length`).
+CONTEXT_WINDOW = {model: 1048576 for model in MODELS}
+CONTEXT_WINDOW["mistral-medium-latest"] = 262144
+# Output caps, per model. `mistral-large-4-0` is enforced upstream ("supports at most
+# 262144 completion tokens"); the others accept larger requests, so these are the
+# published ceilings rather than a probe artefact.
 MAX_TOKENS = {
-    "zai-glm-5-3": 32768,
-    "zai-glm-5-3-flash": 16384,
-    "deepseek-v4-1-flash-1017": 32768,
-    "mistral-large-4-0": 32768,
-    "mistral-medium-latest": 32768,
+    "zai-glm-5-3": 131072,
+    "zai-glm-5-3-flash": 131072,
+    "deepseek-v4-1-flash-1017": 128000,
+    "mistral-large-4-0": 262144,
+    "mistral-medium-latest": 262144,
 }
 # Same names omp shows in its /model picker, so one model reads the same in both
 # agents. Hermes keeps the wire id selectable and puts this beside it as a note;
@@ -64,13 +67,27 @@ MODEL_LABELS = {
     "mistral-large-4-0": "Mistral Large 4 (Vibe)",
     "mistral-medium-latest": "Mistral Medium (Vibe)",
 }
-MODEL_SPECS = {
-    "zai-glm-5-3": "1M ctx, reasoning",
-    "zai-glm-5-3-flash": "1M ctx, reasoning, vision",
-    "deepseek-v4-1-flash-1017": "1M ctx, reasoning, vision",
-    "mistral-large-4-0": "1M ctx, reasoning, vision",
-    "mistral-medium-latest": "256k ctx, reasoning, vision",
-}
+# Vision comes straight from the live catalog capabilities; `zai-glm-5-3` is the one
+# text-only model on the Vibe surface.
+VISION = {model: model != "zai-glm-5-3" for model in MODELS}
+
+
+def _ctx_label(tokens: int) -> str:
+    for unit, size in (("M", 1048576), ("k", 1024)):
+        if tokens >= size and tokens % size == 0:
+            return f"{tokens // size}{unit} ctx"
+    return f"{tokens} ctx"
+
+
+def model_specs(model: str) -> str:
+    """Capabilities line for a picker note, derived from the tables above."""
+    parts = [_ctx_label(CONTEXT_WINDOW.get(model, 1048576)),
+             f"{MAX_TOKENS[model] // 1024}k out" if model in MAX_TOKENS else ""]
+    if effort_ladder(model):
+        parts.append("reasoning")
+    if VISION.get(model):
+        parts.append("vision")
+    return ", ".join(part for part in parts if part)
 
 
 def model_note(model: str) -> str:
@@ -79,27 +96,30 @@ def model_note(model: str) -> str:
     Hermes renders `id · note` and offers no other label slot, so the friendly
     name lives here; the wire id stays untouched.
     """
-    label = MODEL_LABELS.get(model, model)
-    specs = MODEL_SPECS.get(model, "")
-    return f"{label} · {specs}" if specs else label
+    return f"{MODEL_LABELS.get(model, model)} · {model_specs(model)}"
 
-# What each model accepts on the wire. Measured on the live endpoint: any level
-# outside a model's set fails the whole turn with 422, so everything is mapped.
+# What each model accepts on the wire. Measured against the live endpoint
+# (2026-11-27); any level outside a model's set fails the whole turn with 400/422,
+# so every Hermes level is mapped onto the nearest accepted one and never escalates.
+#   zai-glm-*            low | high | max
+#   deepseek-v4-1-flash  none | low | high | xhigh | max
+#   mistral-large-4-0    low | medium | high
+#   mistral-medium-latest none | high
 GLM_EFFORT = {
-    "off": "none", "minimal": "none", "low": "low", "medium": "medium",
-    "high": "high", "xhigh": "high", "max": "high",
+    "off": "low", "none": "low", "minimal": "low", "low": "low", "medium": "low",
+    "high": "high", "xhigh": "high", "max": "max", "ultra": "max",
 }
 DEEPSEEK_EFFORT = {
-    "off": "none", "minimal": "none", "low": "low", "medium": "low",
-    "high": "high", "xhigh": "xhigh", "max": "max",
+    "off": "none", "none": "none", "minimal": "none", "low": "low", "medium": "low",
+    "high": "high", "xhigh": "xhigh", "max": "max", "ultra": "max",
 }
 LARGE_EFFORT = {
-    "off": "low", "minimal": "low", "low": "low", "medium": "medium",
-    "high": "high", "xhigh": "high", "max": "high",
+    "off": "low", "none": "low", "minimal": "low", "low": "low", "medium": "medium",
+    "high": "high", "xhigh": "high", "max": "high", "ultra": "high",
 }
 NO_LOW = {
-    "off": "none", "minimal": "none", "low": "none", "medium": "high",
-    "high": "high", "xhigh": "high", "max": "high",
+    "off": "none", "none": "none", "minimal": "none", "low": "none", "medium": "none",
+    "high": "high", "xhigh": "high", "max": "high", "ultra": "high",
 }
 EFFORT_RANK = {"none": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
 REASONING_EFFORTS = {
@@ -109,6 +129,18 @@ REASONING_EFFORTS = {
     "mistral-large-4-0": LARGE_EFFORT,
     "mistral-medium-latest": NO_LOW,
 }
+
+
+def effort_ladder(model: str) -> tuple[str, ...]:
+    """The wire levels *model* accepts, weakest first.
+
+    Derived from its clamp table so the two can never disagree: every Hermes-internal
+    effort maps onto exactly one of these.
+    """
+    table = REASONING_EFFORTS.get(model)
+    if not table:
+        return ()
+    return tuple(sorted(set(table.values()), key=lambda level: EFFORT_RANK.get(level, 0)))
 OPENAI_REJECTED = ("store", "service_tier", "safety_identifier")
 
 
@@ -437,8 +469,108 @@ class MistralVibeProfile(ProviderProfile):
             for model in MODELS
         ]
 
+    def fetch_models(
+        self, *, api_key: str | None = None, base_url: str | None = None, timeout: float = 8.0
+    ) -> list[str] | None:
+        """The Vibe surface, curated.
+
+        Mistral's own `/models` lists the whole account catalog (codestral, voxtral,
+        magistral, embeddings-adjacent entries) with metadata this plugin does not
+        describe. Offering those rows would hand the picker models whose context and
+        effort tables are unknown, so the catalog stays the five declared here.
+        """
+        return list(MODELS)
+
     def get_max_tokens(self, model: str | None) -> int | None:
         return MAX_TOKENS.get(str(model or ""), self.default_max_tokens)
+
+    def get_model_context_length(self, model: str) -> int | None:
+        return CONTEXT_WINDOW.get(str(model or ""))
+
+    def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
+        """Wire levels this model accepts (declarative form of the clamp table)."""
+        ladder = effort_ladder(str(model or ""))
+        return ladder or None
+
+    def setup_reasoning_efforts(self, model: str) -> tuple[str, ...] | None:
+        """Levels the ``hermes model`` effort step offers: exactly what reaches the wire.
+
+        Every one of them is also a Hermes ladder name, so the picker offers no level
+        that would silently collapse into another one.
+        """
+        return effort_ladder(str(model or "")) or None
+
+    def build_api_kwargs_extras(
+        self, *, reasoning_config: dict | None = None, **context: Any
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Put ``reasoning_effort`` on the request as a TOP-LEVEL field.
+
+        Mistral takes it there, not inside ``extra_body.reasoning`` (the OpenRouter
+        shape). A profile that overrides neither this nor ``reasoning_payload`` sends
+        no reasoning field at all, so the client's level would be dropped silently.
+        The value is already wire-legal for this model; ``normalize_request`` clamps
+        again on the way out, which is idempotent.
+        """
+        if not isinstance(reasoning_config, dict):
+            return {}, {}
+        model = str(context.get("model") or "")
+        ladder = effort_ladder(model)
+        if not ladder:
+            return {}, {}
+        effort = str(reasoning_config.get("effort") or "").strip().lower()
+        if reasoning_config.get("enabled") is False:
+            # Only a model that publishes `none` can be told to stop thinking; the
+            # others would 400 on an invented level, so the field is omitted.
+            return ({}, {"reasoning_effort": "none"}) if "none" in ladder else ({}, {})
+        mapped = _map_effort(effort, model) if effort else None
+        if mapped is None:
+            return {}, {}
+        return {}, {"reasoning_effort": mapped}
+
+    def model_setup_flow(self, config: Any, current_model: str, args: Any) -> None:
+        """``hermes model`` step for this provider: key, then a picker with real names.
+
+        Core's generic API-key flow prints bare wire ids, and the friendly name only
+        exists in a note slot that flow never fills. Everything else (prompt wording,
+        config write, credential storage) stays Hermes' own, imported lazily so provider
+        discovery never pays for a setup import.
+        """
+        from hermes_cli.config import save_env_value
+        from hermes_cli.model_setup import persist_model_selection
+        from hermes_cli.models import static_catalog
+
+        key = _resolve_key(None)
+        if not key:
+            from hermes_cli.cli_output import line_input
+
+            try:
+                typed = line_input("Mistral Vibe API key (mstrl_…): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                return
+            if not typed:
+                print("No key entered. Get one at https://chat.mistral.ai/code → Advanced.")
+                return
+            save_env_value("MISTRAL_VIBE_KEY", typed)
+            key = typed
+
+        rows = self.discover_models() or []
+        notes = {row["id"]: row["note"] for row in rows if row.get("note")}
+        ids = [row["id"] for row in rows] or static_catalog("mistral-vibe")
+        try:
+            from hermes_cli.auth import _prompt_model_selection
+        except ImportError:  # pragma: no cover - older Hermes without the picker helper
+            selected = ids[0] if ids else ""
+        else:
+            selected = _prompt_model_selection(
+                ids, current_model=current_model, notes=notes,
+                confirm_provider=self.name, confirm_base_url=self.base_url, confirm_api_key=key,
+                title="Select default Mistral Vibe model:",
+            )
+        if not selected:
+            print("No change.")
+            return
+        persist_model_selection(selected, self.name, base_url=self.base_url, api_mode=self.api_mode)
+        print(f"Default model set to: {selected} — {MODEL_LABELS.get(selected, '')}")
 
     def create_client(self, **client_kwargs: Any) -> Any:
         """Point the shared OpenAI client at this process's own loopback server.

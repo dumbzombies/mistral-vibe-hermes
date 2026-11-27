@@ -249,9 +249,44 @@ def main() -> int:
     check("every row carries a note", all(row.get("note") for row in rows or []))
     profile = module.MistralVibeProfile(
         name="mistral-vibe", fallback_models=module.MODELS, default_max_tokens=8192,
-        model_capabilities={}, model_aliases={},
+        model_capabilities={}, model_aliases={}, base_url=module.DEFAULT_UPSTREAM + "/v1",
+        api_mode="chat_completions",
     )
-    check("per-model output cap", profile.get_max_tokens("zai-glm-5-3-flash") == 16384, str(profile.get_max_tokens("zai-glm-5-3-flash")))
+    # Measured ceilings: mistral-large-4-0 rejects anything above 262144 with a 400.
+    check("per-model output cap", profile.get_max_tokens("mistral-large-4-0") == 262144, str(profile.get_max_tokens("mistral-large-4-0")))
+    check("output cap falls back for unknown model", profile.get_max_tokens("nope") == 8192)
+    check("context window from the live catalog", profile.get_model_context_length("mistral-medium-latest") == 262144
+          and profile.get_model_context_length("zai-glm-5-3") == 1048576)
+    check("catalog stays the curated five", profile.fetch_models() == list(module.MODELS), str(profile.fetch_models()))
+
+    # -- thinking levels reach the wire --
+    ladder = profile.supported_reasoning_efforts("zai-glm-5-3-flash")
+    check("glm ladder is the measured set", ladder == ("low", "high", "max"), str(ladder))
+    check(
+        "setup offers only wire levels",
+        profile.setup_reasoning_efforts("mistral-medium-latest") == ("none", "high"),
+        str(profile.setup_reasoning_efforts("mistral-medium-latest")),
+    )
+    for model, effort, expected in (
+        ("zai-glm-5-3-flash", "high", "high"),
+        ("zai-glm-5-3-flash", "medium", "low"),      # glm has no medium
+        ("deepseek-v4-1-flash-1017", "xhigh", "xhigh"),
+        ("mistral-large-4-0", "max", "high"),        # large-4 tops out at high
+        ("mistral-medium-latest", "medium", "none"),  # only none|high exist
+    ):
+        extra_body, top_level = profile.build_api_kwargs_extras(
+            reasoning_config={"enabled": True, "effort": effort}, model=model)
+        check(
+            f"{model} {effort} -> reasoning_effort={expected}",
+            top_level.get("reasoning_effort") == expected and not extra_body,
+            str(top_level),
+        )
+    _eb, _tl = profile.build_api_kwargs_extras(
+        reasoning_config={"enabled": False, "effort": "high"}, model="mistral-medium-latest")
+    check("thinking off uses a published level", _tl.get("reasoning_effort") == "none", str(_tl))
+    _eb, _tl = profile.build_api_kwargs_extras(
+        reasoning_config={"enabled": False, "effort": "high"}, model="zai-glm-5-3")
+    check("no invented off level where none is published", _tl == {}, str(_tl))
 
     # -- usage hook reads the Vibe block, not the API one --
     usage = module.MistralVibeProfile.fetch_account_usage(
