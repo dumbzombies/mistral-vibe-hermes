@@ -72,22 +72,32 @@ MODEL_LABELS = {
 VISION = {model: model != "zai-glm-5-3" for model in MODELS}
 
 
-def _ctx_label(tokens: int) -> str:
-    for unit, size in (("M", 1048576), ("k", 1024)):
+def _tokens_label(tokens: int) -> str:
+    """`131072`, `128000` -> `128k`; `262144` -> `256k`; `1048576` -> `1M`.
+
+    Decimal units are exact for the published figures (128000), binary ones for the
+    real windows (1048576), so decimal is tried first and binary after.
+    """
+    for unit, size in (("M", 1000000), ("k", 1000), ("M", 1048576), ("k", 1024)):
         if tokens >= size and tokens % size == 0:
-            return f"{tokens // size}{unit} ctx"
-    return f"{tokens} ctx"
+            return f"{tokens // size}{unit}"
+    return str(tokens)
+
+
+def _ctx_label(tokens: int) -> str:
+    return f"{_tokens_label(tokens)} ctx"
 
 
 def model_specs(model: str) -> str:
     """Capabilities line for a picker note, derived from the tables above."""
-    parts = [_ctx_label(CONTEXT_WINDOW.get(model, 1048576)),
-             f"{MAX_TOKENS[model] // 1024}k out" if model in MAX_TOKENS else ""]
+    parts = [_ctx_label(CONTEXT_WINDOW.get(model, 1048576))]
+    if model in MAX_TOKENS:
+        parts.append(f"{_tokens_label(MAX_TOKENS[model])} out")
     if effort_ladder(model):
         parts.append("reasoning")
     if VISION.get(model):
         parts.append("vision")
-    return ", ".join(part for part in parts if part)
+    return ", ".join(parts)
 
 
 def model_note(model: str) -> str:

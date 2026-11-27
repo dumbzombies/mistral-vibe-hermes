@@ -256,6 +256,13 @@ def main() -> int:
         and by_id["mistral-medium-latest"]["label"] == "Mistral Medium (Vibe)",
     )
     check("every row carries a note", all(row.get("note") for row in rows or []))
+    check(
+        "notes spell out limits in the readable form",
+        by_id["zai-glm-5-3-flash"]["note"] == "GLM 5.3 Flash (Vibe) · 1M ctx, 128k out, reasoning, vision"
+        and by_id["deepseek-v4-1-flash-1017"]["note"].endswith("1M ctx, 128k out, reasoning, vision")
+        and by_id["mistral-medium-latest"]["note"].endswith("256k ctx, 256k out, reasoning, vision"),
+        str({m: r["note"] for m, r in by_id.items()}),
+    )
     profile = module.registered_profile  # field-style hooks only exist on the registered one
     # Measured ceilings: mistral-large-4-0 rejects anything above 262144 with a 400.
     check("per-model output cap", profile.get_max_tokens("mistral-large-4-0") == 262144, str(profile.get_max_tokens("mistral-large-4-0")))
