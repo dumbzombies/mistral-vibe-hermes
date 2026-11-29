@@ -298,11 +298,11 @@ def main() -> int:
         urllib.request.urlopen(f"{url}/models", timeout=5).read())["data"]}
     check(
         "served models advertise the real limits",
-        served["mistral-large-4-0"]["max_output_tokens"] == 262144
-        and served["zai-glm-5-3"]["max_context_length"] == 1048576
-        and served["zai-glm-5-3"]["capabilities"]["vision"] is False
-        and served["mistral-medium-latest"]["max_context_length"] == 262144,
-        str(served.get("mistral-large-4-0")),
+        served["mistral-large-4"]["max_output_tokens"] == 262144
+        and served["glm-5.3"]["max_context_length"] == 1048576
+        and served["glm-5.3"]["capabilities"]["vision"] is False
+        and served["mistral-medium"]["max_context_length"] == 262144,
+        str(served.get("mistral-large-4")),
     )
 
     status, raw = post(f"{url}/chat/completions", {
@@ -346,15 +346,15 @@ def main() -> int:
     check("picker lists every model", set(by_id) == set(module.MODELS), str(by_id))
     check(
         "labels match omp's names",
-        by_id["zai-glm-5-3-flash"]["label"] == "GLM 5.3 Flash (Vibe)"
-        and by_id["mistral-medium-latest"]["label"] == "Mistral Medium (Vibe)",
+        by_id["glm-5.3-flash"]["label"] == "GLM 5.3 Flash (Vibe)"
+        and by_id["mistral-medium"]["label"] == "Mistral Medium (Vibe)",
     )
     check("every row carries a note", all(row.get("note") for row in rows or []))
     check(
         "notes spell out limits in the readable form",
-        by_id["zai-glm-5-3-flash"]["note"] == "GLM 5.3 Flash (Vibe) · 1M ctx, 128k out, reasoning, vision"
-        and by_id["deepseek-v4-1-flash-1017"]["note"].endswith("1M ctx, 128k out, reasoning, vision")
-        and by_id["mistral-medium-latest"]["note"].endswith("256k ctx, 256k out, reasoning, vision"),
+        by_id["glm-5.3-flash"]["note"] == "GLM 5.3 Flash (Vibe) · 1M ctx, 128k out, reasoning, vision"
+        and by_id["deepseek-v4.1-flash"]["note"].endswith("1M ctx, 128k out, reasoning, vision")
+        and by_id["mistral-medium"]["note"].endswith("256k ctx, 256k out, reasoning, vision"),
         str({m: r["note"] for m, r in by_id.items()}),
     )
     profile = module.registered_profile  # field-style hooks only exist on the registered one
@@ -393,6 +393,21 @@ def main() -> int:
     _eb, _tl = profile.build_api_kwargs_extras(
         reasoning_config={"enabled": False, "effort": "high"}, model="zai-glm-5-3")
     check("no invented off level where none is published", _tl == {}, str(_tl))
+
+    # -- friendly ids translate to the wire; wire ids stay accepted --
+    check(
+        "friendly id maps to the wire id",
+        module.wire_model("glm-5.3-flash") == "zai-glm-5-3-flash"
+        and module.wire_model("mistral-medium") == "mistral-medium-latest"
+        and module.wire_model("deepseek-v4.1-flash") == "deepseek-v4-1-flash-1017",
+    )
+    check("wire ids pass through unchanged", module.wire_model("zai-glm-5-3-flash") == "zai-glm-5-3-flash")
+    norm = module.normalize_request({"model": "glm-5.3-flash", "reasoning_effort": "medium", "messages": []})
+    check(
+        "request is translated and clamped",
+        norm["model"] == "zai-glm-5-3-flash" and norm["reasoning_effort"] == "low",
+        str({k: norm[k] for k in ("model", "reasoning_effort")}),
+    )
 
     # -- usage hook reads the Vibe block, not the API one --
     usage = module.MistralVibeProfile.fetch_account_usage(

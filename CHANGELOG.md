@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantics](https://semver.org/) loosely (major.minor).
 
+## [2.2.0] - 2026-11-29
+
+### Changed
+- Model ids are the friendly ones (`glm-5.3-flash`, `deepseek-v4.1-flash`,
+  `mistral-large-4`, `mistral-medium`, `glm-5.3`); requests translate to the
+  wire ids in `normalize_request`. Wire ids still work as aliases.
+
 ## [2.1.0] - 2026-11-29
 
 ### Added

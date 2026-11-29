@@ -42,7 +42,7 @@ trust the source.
 ## Use
 
 ```bash
-hermes -m zai-glm-5-3-flash "reply OK"
+hermes -m glm-5.3-flash "reply OK"
 hermes usage                                     # Vibe month gauge
 hermes model                                     # picker, names match omp's
 ```
@@ -60,18 +60,18 @@ Remove it with `hermes plugins remove mistral-vibe`.
 
 | id | context | output | notes |
 |---|---|---|---|
-| `mistral-large-4-0` | 1M | 256k | reasoning, vision |
-| `mistral-medium-latest` | 256k | 256k | reasoning, vision |
-| `zai-glm-5-3` | 1M | 128k | reasoning |
-| `zai-glm-5-3-flash` | 1M | 128k | reasoning, vision |
-| `deepseek-v4-1-flash-1017` | 1M | 128k | reasoning, vision |
+| `mistral-large-4` | 1M | 256k | reasoning, vision |
+| `mistral-medium` | 256k | 256k | reasoning, vision |
+| `glm-5.3` | 1M | 128k | reasoning |
+| `glm-5.3-flash` | 1M | 128k | reasoning, vision |
+| `deepseek-v4.1-flash` | 1M | 128k | reasoning, vision |
 
 Context comes from the live catalog (`max_context_length`), and the output caps are
-the ones the endpoint enforces — `mistral-large-4-0` rejects anything above 262144.
+the ones the endpoint enforces — `mistral-large-4` rejects anything above 262144.
 `hermes model` shows the same names omp uses, with the wire id kept selectable:
 
 ```
-zai-glm-5-3-flash  · GLM 5.3 Flash (Vibe) · 1M ctx, 128k out, reasoning, vision
+glm-5.3-flash   · GLM 5.3 Flash (Vibe) · 1M ctx, 128k out, reasoning, vision
 ```
 
 Short aliases work too: `glm`, `glm-flash`, `deepseek`, `large`, `medium`.
@@ -81,13 +81,13 @@ else in Hermes' ladder is mapped onto the nearest accepted level, downward:
 
 | model | wire levels |
 |---|---|
-| `zai-glm-5-3`, `zai-glm-5-3-flash` | `low`, `high`, `max` |
-| `deepseek-v4-1-flash-1017` | `none`, `low`, `high`, `xhigh`, `max` |
-| `mistral-large-4-0` | `low`, `medium`, `high` |
-| `mistral-medium-latest` | `none`, `high` |
+| `glm-5.3`, `glm-5.3-flash` | `low`, `high`, `max` |
+| `deepseek-v4.1-flash` | `none`, `low`, `high`, `xhigh`, `max` |
+| `mistral-large-4` | `low`, `medium`, `high` |
+| `mistral-medium` | `none`, `high` |
 
-So `--reasoning max` on `mistral-large-4-0` sends `high`, and `--reasoning medium`
-on `mistral-medium-latest` sends `none` — never an invented level that 400s the
+So `--reasoning max` on `mistral-large-4` sends `high`, and `--reasoning medium`
+on `mistral-medium` sends `none` — never an invented level that 400s the
 whole turn. `hermes model` offers only the levels that reach the wire.
 
 ## What it fixes

@@ -38,39 +38,65 @@ from providers.base import ProviderProfile
 
 DEFAULT_UPSTREAM = "https://api.mistral.ai"
 VIBE_VERSION = os.environ.get("MISTRAL_VIBE_VERSION", "3.1.5")
+# Friendly ids Hermes shows (its `/model` list renders the id, not the label) and
+# the wire ids Mistral accepts. Requests are translated at the upstream boundary;
+# wire ids keep working as aliases.
+WIRE_MODELS = {
+    "glm-5.3-flash": "zai-glm-5-3-flash",
+    "glm-5.3": "zai-glm-5-3",
+    "deepseek-v4.1-flash": "deepseek-v4-1-flash-1017",
+    "mistral-large-4": "mistral-large-4-0",
+    "mistral-medium": "mistral-medium-latest",
+}
 MODELS = (
-    "zai-glm-5-3-flash",
-    "zai-glm-5-3",
-    "deepseek-v4-1-flash-1017",
-    "mistral-large-4-0",
-    "mistral-medium-latest",
+    "glm-5.3-flash",
+    "glm-5.3",
+    "deepseek-v4.1-flash",
+    "mistral-large-4",
+    "mistral-medium",
 )
+
+
+def wire_model(model: Any) -> str:
+    """Wire id for any accepted model id (friendly or already wire)."""
+    name = str(model or "")
+    return WIRE_MODELS.get(name, name)
+
+
+def friendly_id(wire: str) -> str:
+    """Friendly id for a wire id; unaliased models keep their wire id."""
+    for friendly, target in WIRE_MODELS.items():
+        if target == wire:
+            return friendly
+    return wire
+
+
 # Reported by the live catalog (`/v1/models?surface=vibe-code` → `max_context_length`).
 CONTEXT_WINDOW = {model: 1048576 for model in MODELS}
-CONTEXT_WINDOW["mistral-medium-latest"] = 262144
+CONTEXT_WINDOW["mistral-medium"] = 262144
 # Output caps, per model. `mistral-large-4-0` is enforced upstream ("supports at most
 # 262144 completion tokens"); the others accept larger requests, so these are the
 # published ceilings rather than a probe artefact.
 MAX_TOKENS = {
-    "zai-glm-5-3": 131072,
-    "zai-glm-5-3-flash": 131072,
-    "deepseek-v4-1-flash-1017": 128000,
-    "mistral-large-4-0": 262144,
-    "mistral-medium-latest": 262144,
+    "glm-5.3": 131072,
+    "glm-5.3-flash": 131072,
+    "deepseek-v4.1-flash": 128000,
+    "mistral-large-4": 262144,
+    "mistral-medium": 262144,
 }
 # Same names omp shows in its /model picker, so one model reads the same in both
 # agents. Hermes keeps the wire id selectable and puts this beside it as a note;
 # renaming the id would change what reaches the API.
 MODEL_LABELS = {
-    "zai-glm-5-3": "GLM 5.3 (Vibe)",
-    "zai-glm-5-3-flash": "GLM 5.3 Flash (Vibe)",
-    "deepseek-v4-1-flash-1017": "DeepSeek V4.1 Flash (Vibe)",
-    "mistral-large-4-0": "Mistral Large 4 (Vibe)",
-    "mistral-medium-latest": "Mistral Medium (Vibe)",
+    "glm-5.3": "GLM 5.3 (Vibe)",
+    "glm-5.3-flash": "GLM 5.3 Flash (Vibe)",
+    "deepseek-v4.1-flash": "DeepSeek V4.1 Flash (Vibe)",
+    "mistral-large-4": "Mistral Large 4 (Vibe)",
+    "mistral-medium": "Mistral Medium (Vibe)",
 }
 # Vision comes straight from the live catalog capabilities; `zai-glm-5-3` is the one
 # text-only model on the Vibe surface.
-VISION = {model: model != "zai-glm-5-3" for model in MODELS}
+VISION = {model: model != "glm-5.3" for model in MODELS}
 
 
 def _tokens_label(tokens: int) -> str:
@@ -107,7 +133,7 @@ def model_note(model: str) -> str:
     Hermes renders `id · note` and offers no other label slot, so the friendly
     name lives here; the wire id stays untouched.
     """
-    return f"{MODEL_LABELS.get(model, model)} · {model_specs(model)}"
+    return f"{MODEL_LABELS.get(model, MODEL_LABELS.get(wire_model(model), model))} · {model_specs(model)}"
 
 # What each model accepts on the wire. Measured against the live endpoint
 # (2026-11-27); any level outside a model's set fails the whole turn with 400/422,
@@ -139,6 +165,12 @@ REASONING_EFFORTS = {
     "deepseek-v4-1-flash-1017": DEEPSEEK_EFFORT,
     "mistral-large-4-0": LARGE_EFFORT,
     "mistral-medium-latest": NO_LOW,
+    # Friendly ids point at the same tables.
+    "glm-5.3": GLM_EFFORT,
+    "glm-5.3-flash": GLM_EFFORT,
+    "deepseek-v4.1-flash": DEEPSEEK_EFFORT,
+    "mistral-large-4": LARGE_EFFORT,
+    "mistral-medium": NO_LOW,
 }
 
 
@@ -148,7 +180,7 @@ def effort_ladder(model: str) -> tuple[str, ...]:
     Derived from its clamp table so the two can never disagree: every Hermes-internal
     effort maps onto exactly one of these.
     """
-    table = REASONING_EFFORTS.get(model)
+    table = REASONING_EFFORTS.get(wire_model(model))
     if not table:
         return ()
     return tuple(sorted(set(table.values()), key=lambda level: EFFORT_RANK.get(level, 0)))
@@ -342,7 +374,7 @@ def _record_usage(usage: Any) -> None:
 def _map_effort(effort: Any, model: Any) -> str | None:
     if effort is None or effort == "":
         return None
-    table = REASONING_EFFORTS.get(str(model))
+    table = REASONING_EFFORTS.get(wire_model(model))
     if not table:
         return str(effort)
     return table.get(str(effort), _weakest(table))
@@ -397,6 +429,9 @@ def normalize_request(body: dict[str, Any]) -> dict[str, Any]:
             out.pop("reasoning_effort", None)
         else:
             out["reasoning_effort"] = mapped
+    # The picker shows friendly ids; Mistral only knows the wire ids.
+    if isinstance(out.get("model"), str):
+        out["model"] = wire_model(out["model"])
 
     messages = out.get("messages")
     if isinstance(messages, list):
@@ -1029,10 +1064,13 @@ class MistralVibeProfile(ProviderProfile):
         return list(MODELS)
 
     def get_max_tokens(self, model: str | None) -> int | None:
-        return MAX_TOKENS.get(str(model or ""), self.default_max_tokens)
+        # Accept both spellings: the picker's friendly id and the wire id.
+        name = str(model or "")
+        return MAX_TOKENS.get(name, MAX_TOKENS.get(friendly_id(name), self.default_max_tokens))
 
     def get_model_context_length(self, model: str) -> int | None:
-        return CONTEXT_WINDOW.get(str(model or ""))
+        name = str(model or "")
+        return CONTEXT_WINDOW.get(name, CONTEXT_WINDOW.get(friendly_id(name)))
 
     def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
         """Wire levels this model accepts (declarative form of the clamp table)."""
