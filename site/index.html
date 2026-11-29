@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mistral-vibe-hermes — Mistral Vibe</title>
+<meta name="description" content="Mistral Vibe for Hermes — a model-provider plugin. Stdlib only; the server lives inside the Hermes process.">
+<style>
+:root { --accent: ACCENT; --fg: #1a1d29; --muted: #5b6172; --bg: #ffffff; --card: #f6f7fb; --border: #e3e6ee; --code: #f0f1f7; }
+@media (prefers-color-scheme: dark) {
+  :root { --fg: #e8eaf2; --muted: #9aa1b5; --bg: #12141d; --card: #1a1d29; --border: #2a2e3f; --code: #222635; }
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font: 16px/1.65 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.wrap { max-width: 880px; margin: 0 auto; padding: 0 24px 80px; }
+header { padding: 64px 0 40px; border-bottom: 1px solid var(--border); margin-bottom: 40px; }
+.kicker { font-size: 13px; letter-spacing: .12em; text-transform: uppercase; color: var(--accent); font-weight: 600; }
+h1 { font-size: clamp(28px, 5vw, 40px); font-weight: 700; letter-spacing: -.02em; margin: 8px 0 12px; }
+.tagline { font-size: 18px; color: var(--muted); max-width: 640px; }
+.badges { margin-top: 16px; display: flex; gap: 10px; flex-wrap: wrap; }
+.badge { font-size: 12.5px; padding: 4px 12px; border-radius: 99px; border: 1px solid var(--border); background: var(--card); color: var(--muted); }
+h2 { font-size: 22px; font-weight: 650; margin: 48px 0 16px; letter-spacing: -.01em; }
+h3 { font-size: 16px; font-weight: 600; margin: 24px 0 8px; }
+p { margin: 0 0 14px; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px 24px; margin: 16px 0; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+.step { position: relative; }
+.stepnum { position: absolute; top: -10px; left: 16px; background: var(--accent); color: #fff; font-size: 11px; font-weight: 700; border-radius: 99px; padding: 2px 10px; }
+pre { background: var(--code); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; overflow-x: auto; font-size: 13.5px; line-height: 1.55; margin: 8px 0 4px; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .92em; }
+.notpre code { background: var(--code); padding: 1px 6px; border-radius: 5px; }
+.copyrow { display: flex; align-items: center; gap: 10px; margin: 10px 0; }
+.copyrow pre { flex: 1; margin: 0; }
+button.copy { background: var(--card); color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; font-size: 12.5px; cursor: pointer; }
+button.copy:hover { color: var(--fg); border-color: var(--accent); }
+table { width: 100%; border-collapse: collapse; font-size: 14px; margin: 8px 0; }
+th { text-align: left; color: var(--muted); font-weight: 600; font-size: 12.5px; text-transform: uppercase; letter-spacing: .06em; }
+th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); }
+td:first-child code { font-size: 12.5px; }
+ul.quirks { list-style: none; }
+ul.quirks li { padding: 12px 0 12px 34px; position: relative; border-bottom: 1px solid var(--border); }
+ul.quirks li:last-child { border-bottom: 0; }
+ul.quirks li::before { content: "→"; position: absolute; left: 4px; color: var(--accent); font-weight: 700; }
+.checklist { list-style: none; }
+.checklist li { padding: 6px 0 6px 28px; position: relative; }
+.checklist li::before { content: "✓"; position: absolute; left: 2px; color: var(--accent); font-weight: 700; }
+.contracts li { padding: 8px 0 8px 24px; position: relative; }
+.contracts li::before { content: "§"; position: absolute; left: 2px; color: var(--accent); font-weight: 700; }
+footer { margin-top: 64px; padding-top: 24px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13.5px; display: flex; gap: 20px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <div class="kicker">Mistral Vibe · Hermes 0.19 – 0.23</div>
+  <h1>mistral-vibe-hermes</h1>
+  <p class="tagline">Mistral Vibe for Hermes — a model-provider plugin. Stdlib only; the server lives inside the Hermes process.</p>
+  <div class="badges">
+    <span class="badge">MIT license</span>
+    <span class="badge">v2.1.0</span>
+    <span class="badge">loopback only · keys never leave the machine</span>
+  </div>
+</header>
+
+<h2>How it works</h2>
+<div class="grid">
+  <div class="card step"><span class="stepnum">1</span><h3>Runs locally</h3>
+    <p>A self-contained server binds <code>127.0.0.1</code> (port <code>ephemeral</code>) inside your agent. No daemon to babysit, no proxy to deploy, no Worker.</p></div>
+  <div class="card step"><span class="stepnum">2</span><h3>Speaks Vibe</h3>
+    <p>Every upstream call carries the Vibe client <code>User-Agent</code> plus <code>metadata.call_source: "vibe_code"</code>, so spend draws on the $300/month Vibe allowance instead of the $30 API budget.</p></div>
+  <div class="card step"><span class="stepnum">3</span><h3>Keeps thinking honest</h3>
+    <p>Reasoning levels are clamped to what each model actually accepts; starved turns and truncated tool calls are retried invisibly while the client has seen nothing.</p></div>
+</div>
+
+<h2>Install</h2>
+<h3>hermes</h3>
+<div class="copyrow"><pre><code>hermes plugins install dumbzombies/mistral-vibe-hermes</code></pre><button class="copy" data-cmd="hermes plugins install dumbzombies/mistral-vibe-hermes">copy</button></div><h3>docker</h3>
+<div class="copyrow"><pre><code>docker exec hermes hermes plugins install dumbzombies/mistral-vibe-hermes --ref &lt;sha> --enable</code></pre><button class="copy" data-cmd="docker exec hermes hermes plugins install dumbzombies/mistral-vibe-hermes --ref &lt;sha> --enable">copy</button></div>
+
+<p class="notpre" style="color:var(--muted); font-size:14px;">Keys live in <code>~/.mistral-vibe/keys.json</code> (chmod 600) — never in the repo. <code>hermes usage</code> shows used %, dollars left and the reset date.</p>
+
+<h2>Models</h2>
+<p style="color:var(--muted); font-size:14px;">Measured against the live endpoint — contexts are what the catalog advertises, output caps the enforced/conservative ceilings, effort levels the full accepted set.</p>
+<table>
+  <thead><tr><th>id</th><th>label</th><th>context</th><th>max out</th><th>vision</th><th>tools</th><th>reasoning levels</th></tr></thead>
+  <tbody><tr><td><code>zai-glm-5-3</code></td><td>GLM 5.3</td><td>1M</td><td>128k</td><td>no</td><td>yes</td><td>low · high · max</td></tr>
+<tr><td><code>zai-glm-5-3-flash</code></td><td>GLM 5.3 Flash</td><td>1M</td><td>128k</td><td>yes</td><td>yes</td><td>low · high · max</td></tr>
+<tr><td><code>deepseek-v4-1-flash-1017</code></td><td>DeepSeek V4.1 Flash</td><td>1M</td><td>128k</td><td>yes</td><td>yes</td><td>none · low · high · xhigh · max</td></tr>
+<tr><td><code>mistral-large-4-0</code></td><td>Mistral Large 4</td><td>1M</td><td>256k</td><td>yes</td><td>yes</td><td>low · medium · high</td></tr>
+<tr><td><code>mistral-medium-latest</code></td><td>Mistral Medium</td><td>256k</td><td>256k</td><td>yes</td><td>yes</td><td>none · high</td></tr>
+</tbody>
+</table>
+
+<h2>Quota &amp; state</h2>
+<div class="card">
+<p><code>GET /api/state</code> on the plugin's port serves counters, a cached budget, key fingerprints and cooldowns — the same JSON that <code>hermes usage</code> renders:</p>
+<pre><code>curl -s http://127.0.0.1:ephemeral/api/state | jq '{{.requests, .budget.vibe_budget, .keys}}'</code></pre>
+</div>
+
+<h2>Troubleshooting</h2>
+<ul class="quirks">
+<li><strong>manifest_version stays 1</strong><br><span style="color:var(--muted); font-size:14px;">Hermes 0.19 rejects version 2; version 1 loads on 0.19 through 0.23</span></li>
+<li><strong>no shell scripts in the repo</strong><br><span style="color:var(--muted); font-size:14px;">Hermes' install-time security scan blocks destructive installers — the plugin ships alone</span></li>
+<li><strong><code>hermes -z</code> is not a routing test</strong><br><span style="color:var(--muted); font-size:14px;">use <code>hermes chat -q "…" -Q</code> to prove the plugin served the turn</span></li>
+
+</ul>
+
+<h2>The shared contract</h2>
+<p style="color:var(--muted); font-size:14px;">All three plugins — the <a href="#footer">sibling repos below</a> — pin the same behavior, so an agent migrating between hosts changes nothing observable:</p>
+<ul class="contracts">
+  <li>Identical measured reasoning tables (GLM <code>low|high|max</code>, DeepSeek <code>none|low|high|xhigh|max</code>, Large <code>low|medium|high</code>, Medium <code>none|high</code>; <code>ultra</code> maps to the strongest accepted level; unknown levels floor to the weakest).</li>
+  <li>Identical measured output caps: <code>131072/131072/128000/262144/262144</code>.</li>
+  <li>Same <code>/api/state</code> shape: <code>keys.list[]</code> with fingerprint + <code>cooldown_s</code>, <code>requests</code> counters including <code>reasoning_retries</code>, cached <code>budget</code>.</li>
+  <li>Same retry policy: 429/5xx transparently (bounded), 401/403 parks the key for 10 min, starved/streamed truncation recovered while nothing was shown.</li>
+  <li>Loopback security model: binds <code>127.0.0.1</code> only, browser origins rejected, keys read from <code>~/.mistral-vibe/</code> or env, never logged.</li>
+</ul>
+
+<footer id="footer">
+  <span>© dumbzombies · MIT</span>
+  <a href="https://github.com/dumbzombies/mistral-vibe-pi">pi</a>
+  <a href="https://github.com/dumbzombies/mistral-vibe-opencode">opencode</a>
+  <a href="https://github.com/dumbzombies/mistral-vibe-hermes">hermes</a>
+  <a href="https://github.com/dumbzombies/vibe2api">vibe2api</a>
+</footer>
+</div>
+<script>
+document.querySelectorAll('button.copy').forEach(function (b) {{
+  b.addEventListener('click', function () {{
+    navigator.clipboard.writeText(b.dataset.cmd).then(function () {{
+      b.textContent = 'copied';
+      setTimeout(function () {{ b.textContent = 'copy'; }}, 1200);
+    }});
+  }});
+}});
+</script>
+</body>
+</html>
