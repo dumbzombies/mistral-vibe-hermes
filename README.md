@@ -1,5 +1,7 @@
 # mistral-vibe-hermes
 
+[![CI](https://github.com/dumbzombies/mistral-vibe-hermes/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/dumbzombies/mistral-vibe-hermes/actions/workflows/ci.yml) [![Docs](https://img.shields.io/badge/docs-dumbzombies.github.io%2Fhermes-blue)](https://dumbzombies.github.io/mistral-vibe-hermes/) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 Mistral Vibe for [Hermes](https://hermes-agent.nousresearch.com), as a model-provider plugin.
 
 Mistral bills tool use against an API key's $30/month budget. The Vibe client draws on a
@@ -112,6 +114,9 @@ All of it is handled in `normalize_request` / `normalize_response`, in one file:
 | `MISTRAL_VIBE_KEY` | unset | your `mstrl_…` key (also read from `$HERMES_HOME/.env`) |
 | `MISTRAL_VIBE_VERSION` | `3.1.5` | version in the Vibe `User-Agent` |
 | `MISTRAL_BASE` | `https://api.mistral.ai` | upstream override |
+
+The plugin also serves `GET /api/state` on its loopback port (counters, cached budget,
+key fingerprint, cooldowns) in the same shape as the pi and opencode plugins.
 
 `hermes usage` reads the `vibe_budget` block of `/v1/billing/budget`. The top-level fields in
 that payload describe the API allowance, which is why a naive read reports the wrong month.
