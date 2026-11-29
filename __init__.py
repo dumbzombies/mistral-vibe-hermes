@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -187,6 +188,155 @@ def _resolve_key(api_key: str | None) -> str | None:
 
 def _weakest(table: dict[str, str]) -> str:
     return sorted(set(table.values()), key=lambda v: EFFORT_RANK.get(v, 0))[0]
+
+
+# ── resilience (parity with the omp/pi and opencode plugins) ─────────
+
+MAX_EFFORT_STEPS = 5
+
+# Upstream rejections worth retrying on the same effort: auth failures move to
+# the (single) key's cooldown and are not retried; rate limits and brief 5xx are.
+RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+MAX_ATTEMPTS = 3
+COOLDOWN_S = 600  # a 401/403 parks the key for ten minutes, like the TS plugins
+
+_MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
+ERROR_LOG = os.path.join(_MODULE_DIR, "mistral-vibe-errors.log")
+ERROR_LOG_MAX = 256 * 1024
+
+# Shared per-process counters and caches, guarded by one lock (the handler runs
+# on ThreadingHTTPServer worker threads).
+_STATE_LOCK = threading.Lock()
+_STATE = {
+    "started_at": time.time(),
+    "total": 0,
+    "errors": 0,
+    "tokens_in": 0,
+    "tokens_out": 0,
+    "tokens_cached": 0,
+    "reasoning_out": 0,
+    "reasoning_retries": 0,
+    "cooldown": {},  # key -> unix seconds until which it is parked
+    "budget": None,  # (data, unix-seconds fetched)
+}
+
+
+def _log_upstream_error(status: int, model: str, effort: Any, detail: str) -> None:
+    """One JSON line per upstream rejection, rolled over at 256 KiB.
+
+    Mirrors the omp/pi error-log format so the same tooling reads both. Never
+    logs the API key or the request messages — diagnostics only.
+    """
+    try:
+        size = os.path.getsize(ERROR_LOG) if os.path.exists(ERROR_LOG) else 0
+        if size > ERROR_LOG_MAX:
+            os.replace(ERROR_LOG, f"{ERROR_LOG}.1")
+        entry = {
+            "ts": int(time.time()),
+            "status": status,
+            "model": model,
+            "effort": effort if isinstance(effort, str) else None,
+            "detail": str(detail)[:2000],
+        }
+        with open(ERROR_LOG, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass  # diagnostics must never break a request
+
+
+def _fingerprint(key: str) -> str:
+    """Same truncation-hash as the TS plugins, so one fingerprint means one key.
+
+    Bit-exact port: accumulate `(h * 31 + code)` in 32-bit wrap, render unsigned
+    as eight hex digits behind the six-character key prefix.
+    """
+    h = 0
+    for ch in key:
+        h = (h * 31 + ord(ch)) & 0xFFFFFFFF
+    return f"{key[:6]}…{h:08x}"
+
+
+def _is_complete_json(args: str) -> bool:
+    """Cheap bracket/brace depth walk that respects string escapes.
+
+    `JSON.parse` per delta would be O(n²) on streamed fragments; a depth walk
+    decides the only failure mode that matters — a value cut off mid-string or
+    mid-object (depth positive, or a string still open).
+    """
+    s = args.strip()
+    if not s or s[0] not in "{[":
+        return True  # not an object: nothing to balance
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in s:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+    return depth == 0 and not in_string
+
+
+def _next_lower_effort(model: str, current: Any) -> str | None:
+    """The next weaker wire level after *current*, or None at the bottom.
+
+    `effort_ladder` is weakest-first, so walking down means index-1; an
+    unrecognised level starts from the strongest, exactly like the TS plugins.
+    """
+    ladder = effort_ladder(str(model or ""))
+    if not ladder:
+        return None
+    try:
+        idx = ladder.index(str(current))
+    except ValueError:
+        return ladder[-1] if len(ladder) > 1 else None
+    return ladder[idx - 1] if idx > 0 else None
+
+
+def _load_budget(key: str) -> dict[str, Any] | None:
+    """Cached (60 s) `/v1/billing/budget` body for `/api/state`."""
+    with _STATE_LOCK:
+        cached = _STATE["budget"]
+    if cached and time.time() - cached[1] < 60:
+        return cached[0]
+    request = urllib.request.Request(
+        f"{_upstream()}/v1/billing/budget",
+        headers={"Authorization": f"Bearer {key}", "User-Agent": _vibe_ua()},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            data = json.loads(response.read().decode())
+    except Exception:  # noqa: BLE001 - budget is best-effort, never fatal
+        return cached[0] if cached else None
+    with _STATE_LOCK:
+        _STATE["budget"] = (data, time.time())
+    return data
+
+
+def _record_usage(usage: Any) -> None:
+    if not isinstance(usage, dict):
+        return
+    with _STATE_LOCK:
+        if isinstance(usage.get("prompt_tokens"), (int, float)):
+            _STATE["tokens_in"] += int(usage["prompt_tokens"])
+        if isinstance(usage.get("completion_tokens"), (int, float)):
+            _STATE["tokens_out"] += int(usage["completion_tokens"])
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict) and isinstance(details.get("cached_tokens"), (int, float)):
+            _STATE["tokens_cached"] += int(details["cached_tokens"])
+        rdetails = usage.get("completion_tokens_details")
+        if isinstance(rdetails, dict) and isinstance(rdetails.get("reasoning_tokens"), (int, float)):
+            _STATE["reasoning_out"] += int(rdetails["reasoning_tokens"])
 
 
 def _map_effort(effort: Any, model: Any) -> str | None:
@@ -352,7 +502,10 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib naming
         if self.path.rstrip("/") in ("/healthz", "/health"):
-            self._json(200, {"ok": True, "service": "mistral-vibe-hermes", "models": len(MODELS)})
+            self._json(200, {"ok": True, "service": "mistral-vibe-hermes", "mode": "in-process", "port": _Server.port(), "models": len(MODELS)})
+            return
+        if self.path.rstrip("/").endswith("/api/state"):
+            _ServerState.serve(self)
             return
         if self.path.rstrip("/").endswith("/models"):
             self._json(200, {
@@ -385,10 +538,34 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": {"message": f"no route {self.path}"}})
             return
         body = normalize_request(self._read_body())
+        model = str(body.get("model") or "")
         key = self._key()
         if not key:
             self._json(401, {"error": {"message": "no Mistral Vibe key: set MISTRAL_VIBE_KEY or run `hermes auth add mistral-vibe`"}})
             return
+        with _STATE_LOCK:
+            parked = _STATE["cooldown"].get(key, 0)
+            _STATE["total"] += 1
+        if parked > time.time():
+            self._json(429, {"error": {"message": "the Vibe key is cooling down after an auth rejection; retry later", "retry_after_s": int(parked - time.time())}})
+            return
+        try:
+            self._serve(body, key)
+        except (BrokenPipeError, ConnectionResetError):
+            with _STATE_LOCK:
+                _STATE["errors"] += 1
+            # Client went away; nothing to tell.
+        except Exception as exc:  # noqa: BLE001 - never take down the server thread
+            with _STATE_LOCK:
+                _STATE["errors"] += 1
+            try:
+                self._json(500, {"error": {"message": f"internal error: {exc}"}})
+            except Exception:  # noqa: BLE001 - headers may already be out
+                pass
+
+    def _upstream_call(self, body: dict[str, Any], key: str) -> tuple[str, Any]:
+        """One upstream request: `("response", handle)`, `("http", HTTPError)`,
+        or `("network", exc)` — same classification the TS plugins use."""
         headers = {
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
@@ -402,56 +579,355 @@ class _Handler(BaseHTTPRequestHandler):
             method="POST",
         )
         try:
-            response = urllib.request.urlopen(request, timeout=120)
+            return "response", urllib.request.urlopen(request, timeout=120)
         except urllib.error.HTTPError as exc:
+            return "http", exc
+        except Exception as exc:  # noqa: BLE001 - network failure surfaces as a 502
+            return "network", exc
+
+    def _serve(self, body: dict[str, Any], key: str) -> None:
+        """Retry walk shared by both paths, then branch on `stream`."""
+        model = str(body.get("model") or "")
+        kind, exc = self._upstream_call(body, key)
+        # Bounded retry on rate limits and brief 5xx: cheap and fast (like the
+        # TS plugins' MAX_ATTEMPTS). A transport failure is not an effort
+        # problem; the first honest error wins.
+        for _ in range(MAX_ATTEMPTS - 1):
+            if kind == "response":
+                break
+            status = getattr(exc, "code", None)
+            if status not in RETRY_STATUS:
+                break
+            if status in (401, 403):
+                break
+            _log_upstream_error(status, model, body.get("reasoning_effort"), f"retryable upstream {status}")
+            kind, exc = self._upstream_call(body, key)
+        if kind == "http":
             detail = exc.read().decode("utf-8", "replace")
+            with _STATE_LOCK:
+                _STATE["errors"] += 1
+                if exc.code in (401, 403):
+                    # Park the key for ten minutes, same as the TS plugins.
+                    _STATE["cooldown"][key] = time.time() + COOLDOWN_S
+            _log_upstream_error(exc.code, model, body.get("reasoning_effort"), detail or exc.reason)
             self._json(exc.code, {"error": {"message": detail or exc.reason, "type": "upstream_error"}})
             return
-        except Exception as exc:  # noqa: BLE001 - network failure surfaces as a 502
+        if kind == "network":
+            with _STATE_LOCK:
+                _STATE["errors"] += 1
             self._json(502, {"error": {"message": f"upstream unreachable: {exc}"}})
             return
+        response = exc
 
         if not body.get("stream"):
-            with response:
-                raw = response.read()
-            try:
-                payload = json.loads(raw)
-            except json.JSONDecodeError:
-                self._json(502, {"error": {"message": "upstream sent a non-JSON body"}})
-                return
-            self._json(200, normalize_response(payload))
+            self._serve_non_stream(response, body, key)
             return
+        self._serve_stream(response, body, key)
 
+    def _serve_non_stream(self, response: Any, body: dict[str, Any], key: str) -> None:
+        model = str(body.get("model") or "")
+        with response:
+            raw = response.read()
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            with _STATE_LOCK:
+                _STATE["errors"] += 1
+            self._json(502, {"error": {"message": "upstream sent a non-JSON body"}})
+            return
+        data = normalize_response(payload)
+        if isinstance(data, dict):
+            _record_usage(data.get("usage"))
+        # Visible answer length: reasoning parts are not visible text, so a
+        # thinking-only body counts as empty (the starved-turn case).
+        def _content_len(d: Any) -> int:
+            choice = (d.get("choices") or [None])[0] if isinstance(d, dict) and d.get("choices") else None
+            message = choice.get("message") if isinstance(choice, dict) else None
+            content = message.get("content") if isinstance(message, dict) else None
+            if isinstance(content, str):
+                return len(content)
+            if isinstance(content, list):
+                return sum(len(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+            return 0
+
+        def _truncated_call(d: Any) -> dict[str, Any] | None:
+            choice = (d.get("choices") or [None])[0] if isinstance(d, dict) and d.get("choices") else None
+            message = choice.get("message") if isinstance(choice, dict) else None
+            calls = message.get("tool_calls") if isinstance(message, dict) else None
+            if not isinstance(calls, list):
+                return None
+            for index, tc in enumerate(calls):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                args = fn.get("arguments")
+                if isinstance(args, str) and args.strip() and not _is_complete_json(args):
+                    return {"index": index, "args": args}
+            return None
+
+        def _starved(d: Any) -> bool:
+            choice = (d.get("choices") or [None])[0] if isinstance(d, dict) and d.get("choices") else None
+            return bool(
+                isinstance(choice, dict)
+                and choice.get("finish_reason") == "length"
+                and _content_len(d) == 0
+            )
+
+        # Nothing shown yet, so a retry is invisible to the client regardless
+        # of which rung it lands on.
+        outcome = data
+        effort = body.get("reasoning_effort")
+        for _ in range(MAX_EFFORT_STEPS):
+            if not isinstance(outcome, dict) or not _starved(outcome):
+                break
+            lowered = _next_lower_effort(model, effort)
+            if lowered is None:
+                break
+            effort = lowered
+            with _STATE_LOCK:
+                _STATE["reasoning_retries"] += 1
+                _STATE["total"] += 1
+            kind, exc = self._upstream_call({**body, "reasoning_effort": lowered}, key)
+            if kind != "response":
+                break
+            with exc:
+                try:
+                    outcome = normalize_response(json.loads(exc.read().decode("utf-8", "replace")))
+                except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+                    break
+            if isinstance(outcome, dict):
+                _record_usage(outcome.get("usage"))
+
+        if not isinstance(outcome, dict):
+            with _STATE_LOCK:
+                _STATE["errors"] += 1
+            self._json(502, {"error": {"message": "upstream sent a non-object body"}})
+            return
+        if _starved(outcome):
+            with _STATE_LOCK:
+                _STATE["errors"] += 1
+            self._json(502, {"error": {"message": "the model exhausted max_tokens on reasoning before writing any answer; lower the thinking level"}})
+            return
+        broken = _truncated_call(outcome)
+        if broken is not None:
+            with _STATE_LOCK:
+                _STATE["errors"] += 1
+            _log_upstream_error(200, model, None, f"truncated tool call after {len(broken['args'])} chars of arguments")
+            self._json(502, {"error": {"message": f"tool call {broken['index']} was cut off by max_tokens after {len(broken['args'])} characters of arguments; ask for a smaller edit or raise max_tokens", "code": "truncated_tool_call"}})
+            return
+        self._json(200, outcome)
+
+    def _serve_stream(self, response: Any, body: dict[str, Any], key: str) -> None:
+        """Stream with the omp/pi recovery: hold back only the finish chunk, so
+        a starved turn or a truncated tool call can be retried invisibly.
+
+        Reasoning deltas stream through immediately (a thinking model emits them
+        for minutes; withholding them looks like a hang). Held back: the
+        terminal finish chunk and tool-call deltas — nothing the client acts on.
+        A retry is invisible as long as no visible text was written.
+        """
+        model = str(body.get("model") or "")
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
-        try:
-            with response:
-                for raw in response:
-                    line = raw.decode("utf-8", "replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        self.wfile.write(b"data: [DONE]\n\n")
-                        break
-                    try:
-                        payload = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
-                    for chunk in split_finish_chunk(normalize_response(payload)):
-                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
-        except Exception as exc:  # noqa: BLE001 - client-facing stream error
-            self.wfile.write(f"data: {json.dumps({'error': {'message': str(exc)}})}\n\n".encode())
-        finally:
+
+        def _pass(h: Any) -> dict[str, Any]:
+            """One upstream pass. Returns what the retry loop needs:
+            failure?, starved?, broken call?, withheld chunks, written-text len."""
+            written = 0          # visible chars already pushed to the client
+            held: list[dict[str, Any]] = []
+            cut_off = False      # terminal finish_reason was "length"
+            saw_finish = False
+            tool_args: dict[int, str] = {}
             try:
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-            except Exception:  # noqa: BLE001 - the client may already be gone
-                pass
+                with h:
+                    for raw in h:
+                        line = raw.decode("utf-8", "replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            payload = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        for chunk in split_finish_chunk(normalize_response(payload)):
+                            if not isinstance(chunk, dict):
+                                continue
+                            choice = (chunk.get("choices") or [None])[0]
+                            if not isinstance(choice, dict):
+                                continue
+                            delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+                            finish = choice.get("finish_reason")
+                            if finish:
+                                saw_finish = True
+                                if finish == "length":
+                                    cut_off = True
+                            text = delta.get("content")
+                            if isinstance(text, str):
+                                written += len(text)
+                            elif isinstance(text, list):
+                                # Typed parts: only text parts are visible; a
+                                # thinking-only body stays at 0 (the starved case).
+                                written += sum(
+                                    len(p.get("text") or "")
+                                    for p in text
+                                    if isinstance(p, dict) and p.get("type") == "text"
+                                )
+                            if isinstance(delta.get("tool_calls"), list):
+                                for tc in delta["tool_calls"]:
+                                    if isinstance(tc, dict):
+                                        index = tc["index"] if isinstance(tc.get("index"), int) else 0
+                                        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                                        frag = fn.get("arguments")
+                                        if isinstance(frag, str):
+                                            tool_args[index] = tool_args.get(index, "") + frag
+                            if finish or delta.get("tool_calls"):
+                                held.append(chunk)     # withheld until keepable
+                            else:
+                                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+            except Exception as exc:  # noqa: BLE001 - transport fault mid-stream
+                # A fault with visible text already out cannot be retried
+                # (duplicating it) but also cannot be un-seen; report it.
+                return {"failure": str(exc), "written": written, "held": held,
+                        "cut_off": False, "saw_finish": saw_finish, "tool_args": tool_args}
+            broken = next((a for a in tool_args.values() if a.strip() and not _is_complete_json(a)), None)
+            starved = cut_off and written == 0
+            retryable = written == 0 and bool(starved or broken is not None or not saw_finish)
+            return {"failure": None, "written": written, "held": held,
+                    "cut_off": cut_off, "saw_finish": saw_finish,
+                    "tool_args": tool_args, "broken": broken,
+                    "starved": starved, "retryable": retryable}
+
+        try:
+            effort = body.get("reasoning_effort")
+            outcome: dict[str, Any] | None = None
+            handle: Any = response
+            for _ in range(MAX_EFFORT_STEPS + 1):
+                result = _pass(handle)
+                if result.get("failure"):
+                    outcome = result
+                    break
+                if result.get("retryable"):
+                    lowered = _next_lower_effort(model, effort)
+                    if lowered is None or lowered == effort:
+                        outcome = result
+                        break
+                    effort = lowered
+                    with _STATE_LOCK:
+                        _STATE["reasoning_retries"] += 1
+                        _STATE["total"] += 1
+                    kind2, exc2 = self._upstream_call({**body, "reasoning_effort": lowered}, key)
+                    if kind2 != "response":
+                        outcome = result
+                        break
+                    handle = exc2
+                    continue
+                outcome = result
+                break
+            outcome = outcome or result
+
+            failure = outcome.get("failure")
+            if not failure:
+                if outcome.get("starved"):
+                    failure = ("the model exhausted max_tokens on reasoning before writing any answer; "
+                               "lower the thinking level")
+                elif outcome.get("broken") is not None:
+                    # Every rung truncated the call: held chunks were never
+                    # flushed, so report instead of a bare [DONE].
+                    failure = (f"tool call was cut off by max_tokens after "
+                               f"{len(outcome['broken'])} characters of arguments; "
+                               "ask for a smaller edit or raise max_tokens")
+                elif not outcome.get("saw_finish"):
+                    failure = "upstream ended the stream without a finish_reason; the reply is incomplete"
+
+            if failure:
+                with _STATE_LOCK:
+                    _STATE["errors"] += 1
+                # The chat-completions SDK ignores SSE events without `choices`,
+                # so an in-band error envelope is dropped silently. An unknown
+                # finish_reason is the one signal it fails loudly on.
+                try:
+                    self.wfile.write(f"data: {json.dumps({'id': f'mv-incomplete-{int(time.time())}', 'object': 'chat.completion.chunk', 'created': int(time.time()), 'model': model, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'incomplete_reasoning'}], 'error': {'message': failure, 'type': 'upstream_stream_error', 'code': 'incomplete_stream'}})}\n\n".encode("utf-8"))
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                if not outcome.get("retryable") and not outcome.get("starved") and outcome.get("broken") is None:
+                    # Non-recoverable transport fault: keep whatever completed
+                    # (finish chunks withheld above are flushed only here).
+                    for hchunk in outcome.get("held", []):
+                        try:
+                            self.wfile.write(f"data: {json.dumps(hchunk)}\n\n".encode("utf-8"))
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+            else:
+                # Keepable: flush the withheld tool-call and finish chunks.
+                for hchunk in outcome.get("held", []):
+                    self.wfile.write(f"data: {json.dumps(hchunk)}\n\n".encode("utf-8"))
+            if not outcome.get("broken"):
+                try:
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # the client may already be gone
+        except (BrokenPipeError, ConnectionResetError):
+            raise
+
+
+class _ServerState:
+    """`/api/state`: counters, budget, fingerprints — same shape the opencode
+    plugin and `bin/vibe-quota.sh` read, including the 60 s budget cache."""
+
+    @classmethod
+    def serve(cls, handler: "_Handler") -> None:
+        with _STATE_LOCK:
+            stats = dict(_STATE)  # copy under the lock, release before I/O
+            cooldowns = dict(_STATE["cooldown"])
+        total = max(stats["tokens_in"], 1)
+        # GET carries no OAuth form field; the caller may present the key as a
+        # bearer (the same contract the POST routes use). Fingerprints are all
+        # this endpoint exposes, so honouring it leaks nothing.
+        auth = handler.headers.get("Authorization") or ""
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        key = _resolve_key(None) or (token if token and token not in {"local", "missing"} else None)
+        state = {
+            "ok": True,
+            "version": "1.0.0",
+            "service": "mistral-vibe-hermes",
+            "mode": "in-process",
+            "port": _Server.port(),
+            "user_agent": _vibe_ua(),
+            "uptime_s": int(time.time() - stats["started_at"]),
+            "keys": {
+                # Fingerprints only: raw keys are bearer secrets and this
+                # endpoint is reachable from any local process.
+                "list": (
+                    [{"key": _fingerprint(key), "cooldown_s": max(0, int(cooldowns.get(key, 0) - time.time()))}]
+                    if key
+                    else []
+                ),
+                "writable": False,
+            },
+            "requests": {
+                "total": stats["total"],
+                "errors": stats["errors"],
+                "tokens_in": stats["tokens_in"],
+                "tokens_out": stats["tokens_out"],
+                "tokens_cached": stats["tokens_cached"],
+                "cache_hit_pct": round(1000 * stats["tokens_cached"] / total) / 10,
+                "reasoning_out": stats["reasoning_out"],
+                "reasoning_retries": stats["reasoning_retries"],
+            },
+            "budget": _load_budget(key) if key else None,
+            "models": list(MODELS),
+        }
+        try:
+            handler._json(200, state)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 class _Server:
@@ -459,6 +935,12 @@ class _Server:
 
     _lock = threading.Lock()
     _httpd: ThreadingHTTPServer | None = None
+
+    @classmethod
+    def port(cls) -> int:
+        cls.url()
+        assert cls._httpd is not None
+        return cls._httpd.server_address[1]
 
     @classmethod
     def url(cls) -> str:

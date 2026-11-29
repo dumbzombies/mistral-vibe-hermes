@@ -24,6 +24,10 @@ PLUGIN = ROOT / "__init__.py"
 
 failures: list[str] = []
 seen_requests: list[dict] = []
+# Scenario queue consumed by the fake upstream, resilience checks only:
+# ("starve"|"truncate"|"429"), each consumed on first use. The stock
+# answer resumes once the queue is empty.
+SCENARIOS: list[str] = []
 
 
 def check(label: str, condition: bool, detail: str = "") -> None:
@@ -60,6 +64,56 @@ class Upstream(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         request = json.loads(raw or b"{}")
         seen_requests.append({"body": request, "headers": dict(self.headers)})
+        # Scenario injection: earlier POSTs may script a starve/truncate/429
+        # for resilience checks, before the stock answer below resumes.
+        scenario = SCENARIOS[0] if SCENARIOS else None
+        if scenario == "starve":
+            SCENARIOS.pop(0)
+            sse = (
+                'data: {"choices":[{"index":0,"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"hm"}]}]}}]}\n\n'
+                'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n'
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(sse.encode() + b"data: [DONE]\n\n")
+            return
+        if scenario == "truncate":
+            SCENARIOS.pop(0)
+            if request.get("stream"):
+                sse = (
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":'{\"path\": \"va'}}]}}]}\n\n"
+                    'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n'
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(sse.encode() + b"data: [DONE]\n\n")
+            else:
+                # Same truncation, in the non-stream shape the stock answer uses.
+                payload = json.dumps({
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {"role": "assistant", "tool_calls": [
+                            {"index": 0, "function": {"name": "f", "arguments": '{"path": "va'}}
+                        ], "content": []},
+                    }],
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            return
+        if scenario == "429":
+            SCENARIOS.pop(0)
+            self.send_response(429)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if request.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -155,13 +209,43 @@ def post(url: str, payload: dict) -> tuple[int, str]:
         return exc.code, exc.read().decode()
 
 
+
+_STATE_URL = ""
+
+
+def state_url() -> str:
+    return _STATE_URL
+
+
+def state() -> dict:
+    return json.loads(urllib.request.urlopen(_STATE_URL, timeout=5).read())
+
+
+def error_log_entries() -> list[dict]:
+    log = pathlib.Path(PLUGIN).parent / "mistral-vibe-errors.log"
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+
+
+def _TS_FINGERPRINT(key: str) -> str:
+    h = 0
+    for ch in key:
+        h = (h * 31 + ord(ch)) & 0xFFFFFFFF
+    return f"{key[:6]}…{h:08x}"
+
+
 def main() -> int:
+    global _STATE_URL
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     upstream.daemon_threads = True
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
     os.environ["MISTRAL_BASE"] = f"http://127.0.0.1:{upstream.server_address[1]}"
 
     module = load_plugin()
+    _STATE_URL = f"http://127.0.0.1:{module._Server.port()}/api/state"
+    log_path = pathlib.Path(PLUGIN).parent / "mistral-vibe-errors.log"
+    log_path.write_text("")  # fresh log: earlier runs must not leak assertions
 
     # -- request shaping --
     body = module.normalize_request({
@@ -316,6 +400,97 @@ def main() -> int:
     )
     check("usage reads vibe_budget", usage is not None and usage.windows[0].used_percent == 12.5, str(usage))
     check("usage labels the allowance", "$300" in (usage.windows[0].detail or ""), str(usage.windows[0].detail))
+
+
+    # -- resilience: starved stream retries at a lower effort, invisibly --
+    SCENARIOS.append("starve")
+    calls_before = len(seen_requests)
+    status, raw = post(f"{url}/chat/completions", {
+        "model": "zai-glm-5-3-flash", "max_tokens": 8, "stream": True,
+        "reasoning_effort": "high",
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    text = ""
+    ok_done = False
+    for line in raw.splitlines():
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            ok_done = True
+            break
+        chunk = json.loads(data)
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            if isinstance(delta.get("content"), str):
+                text += delta["content"]
+            elif isinstance(delta.get("content"), list):
+                text += "".join(p.get("text") or "" for p in delta["content"] if isinstance(p, dict) and p.get("type") == "text")
+    retried_at = seen_requests[-1]["body"].get("reasoning_effort")
+    check(
+        "starved stream retried at a lower effort without the client seeing it",
+        status == 200 and ok_done and text == "STREAM_OK"
+        and len(seen_requests) == calls_before + 2 and retried_at == "low",
+        f"status={status} text={text!r} calls={len(seen_requests) - calls_before} retried_at={retried_at}",
+    )
+    check("starve retry counted", state()["requests"]["reasoning_retries"] >= 1)
+
+    # -- resilience: a truncated tool call is reported, never forwarded --
+    SCENARIOS.append("truncate")
+    status, raw = post(f"{url}/chat/completions", {
+        "model": "zai-glm-5-3-flash", "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    payload = json.loads(raw)
+    check(
+        "truncated tool call surfaces as a 502, not a parse-fail downstream",
+        status == 502 and payload["error"]["code"] == "truncated_tool_call"
+        and "cut off by max_tokens" in payload["error"]["message"],
+        raw[:160],
+    )
+    check("truncation is in the error log", any("truncated tool call" in entry.get("detail", "") for entry in error_log_entries()))
+    check("error log keeps no key material", all("mstrl_" not in json.dumps(entry) for entry in error_log_entries()))
+
+    # -- resilience: a 429 is retried transparently on the same effort --
+    SCENARIOS.append("429")
+    calls_before = len(seen_requests)
+    status, raw = post(f"{url}/chat/completions", {
+        "model": "zai-glm-5-3-flash", "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    payload = json.loads(raw)
+    check(
+        "a 429 is retried and served",
+        status == 200 and payload["choices"][0]["message"]["content"] == "NONSTREAM_OK"
+        and len(seen_requests) == calls_before + 2,
+        f"status={status} calls={len(seen_requests) - calls_before}",
+    )
+
+    # -- /api/state: the shape vibe-quota scripts read on the other plugins --
+    state_req = urllib.request.Request(
+        f"{url.replace('/v1', '')}/api/state",
+        headers={"Authorization": "Bearer mstrl_test"},
+    )
+    srow = json.loads(urllib.request.urlopen(state_req, timeout=5).read())
+    check("state shape matches the sibling plugins", (
+        srow.get("ok") is True
+        and srow.get("service") == "mistral-vibe-hermes"
+        and srow.get("mode") == "in-process"
+        and isinstance(srow.get("uptime_s"), int)
+        and srow["requests"]["reasoning_retries"] >= 1
+        and srow.get("budget", {}).get("vibe_budget", {}).get("initial_budget") == 300.0
+        and srow.get("models") == list(module.MODELS)
+    ), str(srow)[:220])
+    if srow.get("keys", {}).get("list"):
+        fp = srow["keys"]["list"][0]["key"]
+        check("key fingerprint hides the secret", fp == "mstrl_…fc4e2029" and "test" not in fp, fp)
+    else:
+        check("key fingerprint hides the secret", False, "no keys listed")
+
+    # -- helper parity with the TS plugins (fingerprint hash, JSON depth) --
+    check("fingerprint matches the TS hash", module._fingerprint("mstrl_abc123def456xyz") == _TS_FINGERPRINT("mstrl_abc123def456xyz"))
+    check("JSON depth walk rejects truncated args", not module._is_complete_json('{"path": "va') and module._is_complete_json('{"path": "va"}') and module._is_complete_json("plain"))
+    check("ladder walks downward", module._next_lower_effort("zai-glm-5-3-flash", "high") == "low" and module._next_lower_effort("zai-glm-5-3-flash", "low") is None and module._next_lower_effort("mistral-medium-latest", "high") == "none")
 
     upstream.shutdown()
     if failures:
