@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantics](https://semver.org/) loosely (major.minor).
 
+## [2.3.0] - 2026-12-06
+
+### Added
+- Key pool parity with the omp/pi plugin: request bearer > `MISTRAL_VIBE_KEY`
+  > `~/.mistral-vibe/keys.json` (array, `{keys}`, or `{key}`), deduped,
+  round-robined, with per-key cooldowns — one auth-rejected key no longer
+  kills the whole provider.
+- When the upstream answers JSON to a `stream:true` request, the completion
+  is re-emitted as SSE (payload chunk + finish chunk + [DONE]) instead of a
+  bogus "stream ended without finish_reason" 502.
+- Idle-stream watchdog (`MV_STREAM_IDLE_MS`, default 300 s): a stalled
+  upstream read is cancelled and the turn retried or reported instead of
+  hanging forever.
+
+### Fixed
+- Streams now allow 1 h (configurable via `MV_STREAM_TIMEOUT_S`) instead of
+  the shared 120 s timeout that killed long thinking turns at high effort.
+- A stream that dies mid-flight before any visible text is retried at the
+  same effort, invisibly (matching the TS plugins).
+
 ## [2.2.0] - 2026-11-29
 
 ### Changed

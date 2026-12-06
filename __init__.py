@@ -23,8 +23,10 @@ also implements `fetch_account_usage`, so `hermes usage` shows the Vibe budget.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
+import queue
 import threading
 import time
 import urllib.error
@@ -215,6 +217,59 @@ def _resolve_key(api_key: str | None) -> str | None:
     return key
 
 
+# ── key pool (parity with the omp/pi plugin) ───────────────────────
+# The TS plugins rotate over every configured key and cool down only the one a
+# 401/403 rejected. Sources, in precedence order: request bearer, env, the
+# shared ~/.mistral-vibe/keys.json (same file the omp daemon writes, so one key
+# store serves both agents).
+
+_STATE_DIR = os.environ.get("MISTRAL_VIBE_STATE_DIR") or os.path.expanduser("~/.mistral-vibe")
+KEYS_FILE = os.environ.get("VIBE_KEYS") or os.path.join(_STATE_DIR, "keys.json")
+_RR_COUNTER = itertools.count()
+
+
+def _keys_file_values() -> list[str]:
+    try:
+        with open(KEYS_FILE, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except OSError:
+        return []
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return []
+    candidates: Any = raw if isinstance(raw, list) else (
+        raw.get("keys") if isinstance(raw, dict) else None)
+    if isinstance(candidates, list):
+        return [str(k) for k in candidates if isinstance(k, str) and k]
+    if isinstance(raw, dict) and isinstance(raw.get("key"), str) and raw["key"]:
+        return [raw["key"]]
+    return []
+
+
+def _configured_keys(request_token: str | None = None) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for key in (
+        request_token,
+        os.environ.get("MISTRAL_VIBE_KEY"),
+        _env_file_value("MISTRAL_VIBE_KEY"),
+        *_keys_file_values(),
+    ):
+        if isinstance(key, str) and key and key != "local" and key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def _pick_key(request_token: str | None = None) -> str | None:
+    """Round-robin over keys not in cooldown; None when nothing is usable."""
+    now = time.time()
+    with _STATE_LOCK:
+        pool = [k for k in _configured_keys(request_token) if _STATE["cooldown"].get(k, 0) < now]
+    if not pool:
+        return None
+    return pool[next(_RR_COUNTER) % len(pool)]
+
+
 # ── request normalisation ────────────────────────────────────────────
 
 
@@ -226,11 +281,20 @@ def _weakest(table: dict[str, str]) -> str:
 
 MAX_EFFORT_STEPS = 5
 
-# Upstream rejections worth retrying on the same effort: auth failures move to
-# the (single) key's cooldown and are not retried; rate limits and brief 5xx are.
+# Upstream rejections worth retrying: rate limits and brief 5xx. Auth failures
+# (401/403) park just that key and the pool walk tries the next one, like the
+# TS plugins — a rejected key is not retried.
 RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
 MAX_ATTEMPTS = 3
 COOLDOWN_S = 600  # a 401/403 parks the key for ten minutes, like the TS plugins
+# Thinking models stream for many minutes; the shared 120 s timeout killed
+# long turns. Streams get an hour, matching the TS plugins' 60*60*1000.
+NONSTREAM_TIMEOUT_S = 120
+STREAM_TIMEOUT_S = int(os.environ.get("MV_STREAM_TIMEOUT_S", "3600"))
+# No bytes arriving for this long means the upstream stalled, not that the
+# model is thinking (its reasoning deltas stream); the read is cancelled and
+# the turn retried or reported. Same default as the TS plugins (MV_STREAM_IDLE_MS).
+STREAM_IDLE_S = float(os.environ.get("MV_STREAM_IDLE_MS", "300000")) / 1000
 
 _MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
 ERROR_LOG = os.path.join(_MODULE_DIR, "mistral-vibe-errors.log")
@@ -286,6 +350,48 @@ def _fingerprint(key: str) -> str:
     for ch in key:
         h = (h * 31 + ord(ch)) & 0xFFFFFFFF
     return f"{key[:6]}…{h:08x}"
+
+
+class _StreamIdle(Exception):
+    """Raised when the upstream sends no bytes for STREAM_IDLE_S: a stalled
+    stream is a dead connection, not a slowly-thinking model (reasoning
+    deltas stream; silence does not)."""
+
+
+def _idle_lines(response: Any) -> Any:
+    """Yield the upstream stream's lines, with the TS plugins' idle watchdog.
+
+    A worker thread owns the blocking reads; the generator side enforces
+    STREAM_IDLE_S and cancels the read (closes the response) on timeout, so a
+    hung upstream can neither pin the turn nor keep billing.
+    """
+    items: queue.Queue = queue.Queue()
+    done = object()
+
+    def _pump() -> None:
+        try:
+            for raw in response:
+                items.put(raw)
+        except Exception as exc:  # noqa: BLE001 - re-raised on the reader side
+            items.put(exc)
+        finally:
+            items.put(done)
+
+    threading.Thread(target=_pump, daemon=True).start()
+    while True:
+        try:
+            item = items.get(timeout=STREAM_IDLE_S)
+        except queue.Empty:
+            try:
+                response.close()
+            except Exception:  # noqa: BLE001 - already dead
+                pass
+            raise _StreamIdle(f"upstream stream idle for {int(STREAM_IDLE_S)}s")
+        if item is done:
+            return
+        if isinstance(item, BaseException):
+            raise item
+        yield item
 
 
 def _is_complete_json(args: str) -> bool:
@@ -509,6 +615,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     # -- helpers --
 
+    def _write_line(self, chunk: Any) -> None:
+        # json.dumps defaults to ensure_ascii=True: SSE payloads stay ASCII, so
+        # a chunk-splitting transport cannot mangle a multi-byte character
+        # across network reads (the TS plugins do the same explicitly).
+        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        self.wfile.flush()
+
     def _json(self, status: int, payload: Any) -> None:
         body = json.dumps(payload).encode()
         self.send_response(status)
@@ -517,12 +630,13 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _key(self) -> str | None:
+    def _bearer(self) -> str | None:
+        """The key the client presented, if any. The pool adds the rest."""
         auth = self.headers.get("Authorization") or ""
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
         if token and token not in {"local", "missing"}:
             return token
-        return _resolve_key(None)
+        return None
 
     def _read_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length") or 0)
@@ -573,19 +687,19 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": {"message": f"no route {self.path}"}})
             return
         body = normalize_request(self._read_body())
-        model = str(body.get("model") or "")
-        key = self._key()
-        if not key:
-            self._json(401, {"error": {"message": "no Mistral Vibe key: set MISTRAL_VIBE_KEY or run `hermes auth add mistral-vibe`"}})
+        token = self._bearer()
+        if not _configured_keys(token):
+            self._json(401, {"error": {"message": "no Mistral Vibe key: set MISTRAL_VIBE_KEY, run `hermes auth add mistral-vibe`, or write ~/.mistral-vibe/keys.json"}})
             return
         with _STATE_LOCK:
-            parked = _STATE["cooldown"].get(key, 0)
             _STATE["total"] += 1
-        if parked > time.time():
-            self._json(429, {"error": {"message": "the Vibe key is cooling down after an auth rejection; retry later", "retry_after_s": int(parked - time.time())}})
+        if not _pick_key(token):
+            self._json(429, {"error": {"message": "every configured Vibe key is cooling down after an auth rejection; retry later"}})
             return
         try:
-            self._serve(body, key)
+            # _serve owns the key walk: on a 401/403 it parks that key and
+            # retries the next pool entry before any error reaches the client.
+            self._serve(body, token)
         except (BrokenPipeError, ConnectionResetError):
             with _STATE_LOCK:
                 _STATE["errors"] += 1
@@ -614,36 +728,62 @@ class _Handler(BaseHTTPRequestHandler):
             method="POST",
         )
         try:
-            return "response", urllib.request.urlopen(request, timeout=120)
+            # Streams get an hour (same as the TS plugins): thinking models
+            # stream reasoning for minutes before the first answer character,
+            # and a 120 s cap killed exactly those turns.
+            timeout = STREAM_TIMEOUT_S if body.get("stream") else NONSTREAM_TIMEOUT_S
+            return "response", urllib.request.urlopen(request, timeout=timeout)
         except urllib.error.HTTPError as exc:
             return "http", exc
         except Exception as exc:  # noqa: BLE001 - network failure surfaces as a 502
             return "network", exc
 
-    def _serve(self, body: dict[str, Any], key: str) -> None:
-        """Retry walk shared by both paths, then branch on `stream`."""
+    def _serve(self, body: dict[str, Any], token: str | None) -> None:
+        """Key walk (auth rejection rotates the pool), then the retry walk,
+        then branch on `stream` — the same behavior as the TS plugins'
+        `upstreamChat` + handler."""
         model = str(body.get("model") or "")
-        kind, exc = self._upstream_call(body, key)
-        # Bounded retry on rate limits and brief 5xx: cheap and fast (like the
-        # TS plugins' MAX_ATTEMPTS). A transport failure is not an effort
-        # problem; the first honest error wins.
-        for _ in range(MAX_ATTEMPTS - 1):
-            if kind == "response":
-                break
-            status = getattr(exc, "code", None)
-            if status not in RETRY_STATUS:
-                break
-            if status in (401, 403):
-                break
-            _log_upstream_error(status, model, body.get("reasoning_effort"), f"retryable upstream {status}")
+        key: str | None = None
+        tried: set[str] = set()
+        kind: str = ""
+        exc: Any = None
+        while True:
+            key = _pick_key(token)
+            if not key or key in tried:
+                if kind != "http":
+                    self._json(429, {"error": {"message": "every configured Vibe key is cooling down after an auth rejection; retry later"}})
+                else:
+                    detail = exc.read().decode("utf-8", "replace")
+                    with _STATE_LOCK:
+                        _STATE["errors"] += 1
+                    self._json(exc.code, {"error": {"message": detail or exc.reason, "type": "upstream_error"}})
+                return
+            tried.add(key)
             kind, exc = self._upstream_call(body, key)
+            # Bounded retry on rate limits and brief 5xx: cheap and fast (like
+            # the TS plugins' MAX_ATTEMPTS). A transport failure is not an
+            # effort problem; the first honest error wins.
+            for _ in range(MAX_ATTEMPTS - 1):
+                if kind == "response":
+                    break
+                status = getattr(exc, "code", None)
+                if status not in RETRY_STATUS:
+                    break
+                _log_upstream_error(status, model, body.get("reasoning_effort"), f"retryable upstream {status}")
+                kind, exc = self._upstream_call(body, key)
+            if kind != "http" or exc.code not in (401, 403):
+                break
+            # Park just this key for ten minutes (same as the TS plugins) and
+            # walk to the next pool entry; one dead key no longer kills the
+            # whole provider.
+            with _STATE_LOCK:
+                _STATE["cooldown"][key] = time.time() + COOLDOWN_S
+            detail = exc.read().decode("utf-8", "replace")
+            _log_upstream_error(exc.code, model, body.get("reasoning_effort"), detail or exc.reason)
         if kind == "http":
             detail = exc.read().decode("utf-8", "replace")
             with _STATE_LOCK:
                 _STATE["errors"] += 1
-                if exc.code in (401, 403):
-                    # Park the key for ten minutes, same as the TS plugins.
-                    _STATE["cooldown"][key] = time.time() + COOLDOWN_S
             _log_upstream_error(exc.code, model, body.get("reasoning_effort"), detail or exc.reason)
             self._json(exc.code, {"error": {"message": detail or exc.reason, "type": "upstream_error"}})
             return
@@ -654,10 +794,76 @@ class _Handler(BaseHTTPRequestHandler):
             return
         response = exc
 
+        # An upstream that ignores `stream` answers a complete JSON completion.
+        # The SSE reader finds no data: lines and reports a bogus "no
+        # finish_reason" — detect the content type and re-emit as SSE, like the
+        # TS plugins.
+        content_type = ""
+        try:
+            content_type = str(response.headers.get("Content-Type") or "")
+        except AttributeError:
+            pass
+        if body.get("stream") and "event-stream" not in content_type:
+            self._serve_json_as_stream(response)
+            return
+
         if not body.get("stream"):
             self._serve_non_stream(response, body, key)
             return
         self._serve_stream(response, body, key)
+
+    def _serve_json_as_stream(self, response: Any) -> None:
+        """Upstream ignored `stream` and answered JSON: re-emit it as SSE
+        (one payload chunk + a dedicated finish chunk + [DONE], same shape
+        the TS plugins synthesize)."""
+        with response:
+            raw = response.read()
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            with _STATE_LOCK:
+                _STATE["errors"] += 1
+            self._json(502, {"error": {"message": "upstream returned a non-JSON body",
+                                       "upstream_body": raw[:512].decode("utf-8", "replace")}})
+            return
+        data = normalize_response(payload)
+        if not isinstance(data, dict):
+            with _STATE_LOCK:
+                _STATE["errors"] += 1
+            self._json(502, {"error": {"message": "upstream returned a non-object body"}})
+            return
+        if isinstance(data.get("usage"), dict):
+            _record_usage(data["usage"])
+        usage = data.get("usage")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        base = {k: v for k, v in data.items() if k not in {"choices", "usage"}}
+        base["object"] = "chat.completion.chunk"
+        for index, choice in enumerate(data.get("choices") or []):
+            if not isinstance(choice, dict):
+                continue
+            message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+            delta: dict[str, Any] = {"role": "assistant", "content": message.get("content") or ""}
+            if message.get("reasoning_content"):
+                delta["reasoning_content"] = message["reasoning_content"]
+            if message.get("tool_calls"):
+                delta["tool_calls"] = message["tool_calls"]
+            self._write_line({
+                **base,
+                "choices": [{"index": choice.get("index", index), "delta": delta, "finish_reason": None}],
+            })
+            self._write_line({
+                **base,
+                **({"usage": usage} if usage else {}),
+                "choices": [{"index": choice.get("index", index), "delta": {},
+                             "finish_reason": choice.get("finish_reason") or "stop"}],
+            })
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+        self.close_connection = True
 
     def _serve_non_stream(self, response: Any, body: dict[str, Any], key: str) -> None:
         model = str(body.get("model") or "")
@@ -779,7 +985,7 @@ class _Handler(BaseHTTPRequestHandler):
             tool_args: dict[int, str] = {}
             try:
                 with h:
-                    for raw in h:
+                    for raw in _idle_lines(h):
                         line = raw.decode("utf-8", "replace").strip()
                         if not line.startswith("data:"):
                             continue
@@ -845,6 +1051,18 @@ class _Handler(BaseHTTPRequestHandler):
             for _ in range(MAX_EFFORT_STEPS + 1):
                 result = _pass(handle)
                 if result.get("failure"):
+                    # A mid-stream transport fault with no visible text shown
+                    # is retried at the SAME effort (it is not an effort
+                    # problem; the TS plugins do exactly this), invisibly.
+                    if result.get("written", 1) == 0:
+                        with _STATE_LOCK:
+                            _STATE["total"] += 1
+                        kind2, exc2 = self._upstream_call(body, key)
+                        if kind2 != "response":
+                            outcome = result
+                            break
+                        handle = exc2
+                        continue
                     outcome = result
                     break
                 if result.get("retryable"):
@@ -927,7 +1145,7 @@ class _ServerState:
         # this endpoint exposes, so honouring it leaks nothing.
         auth = handler.headers.get("Authorization") or ""
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-        key = _resolve_key(None) or (token if token and token not in {"local", "missing"} else None)
+        key = _pick_key(token)
         state = {
             "ok": True,
             "version": "1.0.0",

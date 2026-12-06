@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import sys
+import tempfile
 import threading
 import types
 import urllib.request
@@ -21,6 +22,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "__init__.py"
+
+# Hermetic by contract ("no network, no key"): keep any real MISTRAL_VIBE_KEY
+# on this machine (HERMES_HOME/.env) out of the run, or fingerprint and
+# key-walk checks depend on the host's credentials.
+os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="mv-test-home-")
+os.environ.pop("MISTRAL_VIBE_KEY", None)
 
 failures: list[str] = []
 seen_requests: list[dict] = []
@@ -113,6 +120,23 @@ class Upstream(BaseHTTPRequestHandler):
             self.send_response(429)
             self.send_header("Content-Length", "0")
             self.end_headers()
+            return
+        if scenario == "json-stream":
+            SCENARIOS.pop(0)
+            # The stream flag was ignored upstream: a complete JSON completion
+            # answers. The server must re-emit it as SSE, not 502.
+            payload = json.dumps({
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": [{"type": "text", "text": "why"}]},
+                    {"type": "text", "text": "JSONSTREAM_OK"},
+                ]}}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
             return
         if request.get("stream"):
             self.send_response(200)
@@ -479,6 +503,31 @@ def main() -> int:
         status == 200 and payload["choices"][0]["message"]["content"] == "NONSTREAM_OK"
         and len(seen_requests) == calls_before + 2,
         f"status={status} calls={len(seen_requests) - calls_before}",
+    )
+
+    # -- resilience: a stream flag the upstream ignored comes back as SSE --
+
+    SCENARIOS.append("json-stream")
+    status, raw = post(f"{url}/chat/completions", {
+        "model": "zai-glm-5-3-flash", "max_tokens": 8, "stream": True,
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    text, ok_done = "", False
+    for line in raw.splitlines():
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            ok_done = True
+            break
+        chunk = json.loads(data)
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            text += delta.get("content") or ""
+    check(
+        "a JSON answer to a stream request is re-emitted as SSE",
+        status == 200 and ok_done and text == "JSONSTREAM_OK",
+        f"status={status} text={text!r}",
     )
 
     # -- /api/state: the shape vibe-quota scripts read on the other plugins --
